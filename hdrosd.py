@@ -19,7 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 # ── 配置 ──────────────────────────────────────────────────────────
-MONITOR_IP = ""        # 显示器 IP；留空则启动时扫一次局域网（--discover 可单独扫）
+MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
 ADB = "adb"            # adb.exe 路径，或放进 PATH
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
