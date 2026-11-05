@@ -16,12 +16,12 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.FONT_FACE, "Segoe UI")
         self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
         self.assertEqual(tray_icon.FONT_SIZE_SCALE, 0.85)
-        self.assertEqual(tray_icon.FONT_WEIGHT, 400)
-        self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (17, 16, 14, 14))
-        self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (25, 24, 20, 20))
-        self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (33, 32, 27, 27))
+        self.assertEqual(tray_icon.FONT_WEIGHT, 500)
+        self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (16, 16, 14, 14))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 20, 20))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (32, 32, 27, 27))
 
-    def test_normalizes_actual_ink_height_without_widening(self):
+    def test_centers_ink_without_resampling(self):
         width = height = 24
         pixels = bytearray(width * height * 4)
         for y in range(7, 18):
@@ -32,21 +32,17 @@ class TrayGlyphTests(unittest.TestCase):
         visible = [(x, y) for y in range(height) for x in range(width)
                    if pixels[(y * width + x) * 4 + 3] >= 32]
         self.assertEqual((min(x for x, y in visible), max(x for x, y in visible)), (3, 20))
-        self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (5, 17))
+        self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (6, 16))
         self.assertTrue(all(pixels[i] == pixels[i + 3] for i in range(0, len(pixels), 4)))
 
-    def test_mode_label_can_fill_24_pixel_canvas(self):
-        width = height = 24
-        pixels = bytearray(width * height * 4)
-        for y in range(7, 18):
-            for x in range(3, 21):
-                i = (y * width + x) * 4
-                pixels[i:i + 3] = b"\xff\xff\xff"
-        tray_icon.normalize_label_pixels(pixels, width, height, fill_width=True)
-        visible = [(x, y) for y in range(height) for x in range(width)
-                   if pixels[(y * width + x) * 4 + 3] >= 32]
-        self.assertEqual((min(x for x, y in visible), max(x for x, y in visible)), (0, 23))
-        self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (5, 17))
+    def test_centering_preserves_antialiased_values(self):
+        pixels = bytearray(24 * 24 * 4)
+        i = (3 * 24 + 10) * 4
+        pixels[i:i + 3] = bytes((91, 91, 91))
+        tray_icon.normalize_label_pixels(pixels, 24, 24)
+        j = (11 * 24 + 10) * 4
+        self.assertEqual(bytes(pixels[j:j + 4]), bytes((91, 91, 91, 91)))
+        self.assertEqual(sum(pixels[3::4]), 91)
 
     def test_empty_ink_is_safe(self):
         pixels = bytearray(24 * 24 * 4)
