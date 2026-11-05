@@ -1,3 +1,4 @@
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -57,73 +58,120 @@ class MonitorAgentTests(unittest.TestCase):
         self.assertEqual(self.tray.updates[-1][0], "HDR  分区控光:高  亮度:68")
         self.assertEqual(self.tray.updates[-1][2], "hdr")
 
-    def test_alt_arrow_steps_debounce_and_apply_from_fresh_register_value(self):
+    def test_alt_arrow_steps_apply_without_waiting_for_monitor_poll(self):
         self.assertTrue(self.agent.request_brightness_step(5))
         self.assertTrue(self.agent.request_brightness_step(5))
         self.assertTrue(self.agent.request_brightness_step(-5))
         self.assertEqual(self.agent._pending_brightness_steps, 5)
         due = self.agent._brightness_due
-        snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
-        with patch("hdrosd.collect_monitor_snapshot", return_value=(snapshot, True)) as collect, \
-             patch("hdrosd.set_backlight", return_value=(True, True, 47)) as set_backlight, \
+        with patch("hdrosd.step_backlight", return_value=(True, True, 47)) as step, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(due - 0.01)
-            collect.assert_not_called()
+            step.assert_not_called()
             self.agent._apply_pending_brightness(due + 0.01)
-        collect.assert_called_once_with(False)
-        set_backlight.assert_called_once_with(47, True)
+        step.assert_called_once_with(5, False, True)
         self.assertEqual(self.agent.snapshot["brightness"], 47)
 
-    def test_alt_arrow_needs_valid_actual_read_and_stays_in_range(self):
-        self.assertFalse(self.agent.request_brightness_step(1))
-        self.assertFalse(self.agent.request_brightness_step(5.0))
-        self.assertTrue(self.agent.request_brightness_step(5))
-        due = self.agent._brightness_due
-        with patch("hdrosd.collect_monitor_snapshot", return_value=(
-                 {"connected": True, "color": 3, "dimming": 0, "brightness": None}, True
-             )), patch("hdrosd.set_backlight") as set_backlight, \
-             patch("hdrosd.read_hdr", return_value=False), patch("hdrosd.log"):
-            self.agent._apply_pending_brightness(due + 1)
-        set_backlight.assert_not_called()
-        self.assertIsNone(self.agent.snapshot["brightness"])
+    def test_hotkey_worker_wakes_without_waiting_for_monitor_poll(self):
+        applied = threading.Event()
+        worker = threading.Thread(target=self.agent._brightness_worker, daemon=True)
 
-        for current, delta, expected in ((1, -5, 1), (100, 5, 100), (100, -5, 95)):
-            self.agent.request_brightness_step(delta)
-            due = self.agent._brightness_due
-            values = {"connected": True, "color": 3, "dimming": 0, "brightness": current}
-            with patch("hdrosd.collect_monitor_snapshot", return_value=(values, True)), \
-                 patch("hdrosd.set_backlight", return_value=(True, True, expected)) as set_backlight, \
-                 patch("hdrosd.read_hdr", return_value=False), patch("hdrosd.log"):
-                self.agent._apply_pending_brightness(due + 1)
-            if expected == current:
-                set_backlight.assert_not_called()
-            else:
-                set_backlight.assert_called_once_with(expected, True)
-            self.assertEqual(self.agent.snapshot["brightness"], expected)
+        def quick_step(delta, deployed, known_connected):
+            applied.set()
+            return True, True, 47
+
+        with patch("hdrosd.step_backlight", side_effect=quick_step), \
+             patch("hdrosd.read_hdr", return_value=False):
+            worker.start()
+            self.assertTrue(self.agent.request_brightness_step(5))
+            self.assertTrue(applied.wait(1.0))
+            self.agent.stop()
+            worker.join(timeout=1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.agent.snapshot["brightness"], 47)
 
     def test_hotkey_steps_during_a_register_write_are_not_lost(self):
         self.agent.request_brightness_step(5)
         due = self.agent._brightness_due
-        snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
 
-        def write_with_another_keypress(value, deployed):
-            self.assertEqual(value, 47)
+        def write_with_another_keypress(delta, deployed, known_connected):
+            self.assertEqual(delta, 5)
             self.assertTrue(self.agent.request_brightness_step(5))
             return True, True, 47
 
-        with patch("hdrosd.collect_monitor_snapshot", return_value=(snapshot, True)), \
-             patch("hdrosd.set_backlight", side_effect=write_with_another_keypress) as write, \
+        with patch("hdrosd.step_backlight", side_effect=write_with_another_keypress) as write, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(due + 1)
         self.assertEqual(self.agent._pending_brightness_steps, 5)
-        next_snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 47}
-        with patch("hdrosd.collect_monitor_snapshot", return_value=(next_snapshot, True)), \
-             patch("hdrosd.set_backlight", return_value=(True, True, 52)) as next_write, \
+        with patch("hdrosd.step_backlight", return_value=(True, True, 52)) as next_write, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
-        write.assert_called_once_with(47, True)
-        next_write.assert_called_once_with(52, True)
+        write.assert_called_once_with(5, False, True)
+        next_write.assert_called_once_with(5, True, True)
         self.assertEqual(self.agent.snapshot["brightness"], 52)
+
+    def test_step_backlight_reads_actual_register_then_writes_only_backlight(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.deploy_jar", return_value=True), \
+             patch("hdrosd.read_mtk_value", return_value=42) as read_value, \
+             patch("hdrosd.shell", return_value="%s=47" % hdrosd._REGISTER_BACKLIGHT) as shell, \
+             patch("hdrosd.time.sleep"), patch("hdrosd.log"):
+            ok, deployed, actual = hdrosd.step_backlight(5, False)
+        self.assertTrue(ok)
+        self.assertTrue(deployed)
+        self.assertEqual(actual, 47)
+        shell.assert_called_once()
+        command = shell.call_args.args[0]
+        self.assertIn(hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, 47), command)
+        self.assertIn(hdrosd.jni_command("batchGet", hdrosd._REGISTER_BACKLIGHT), command)
+        read_value.assert_called_once_with(hdrosd._REGISTER_BACKLIGHT)
+        self.assertNotIn("g_video__brightness", command)
+
+    def test_step_backlight_retries_delayed_readback_without_reporting_target_early(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.read_mtk_value", side_effect=(42, 47)) as read_value, \
+             patch("hdrosd.shell", return_value="%s=44" % hdrosd._REGISTER_BACKLIGHT), \
+             patch("hdrosd.time.sleep") as sleep, patch("hdrosd.log"):
+            ok, deployed, actual = hdrosd.step_backlight(5, True)
+        self.assertTrue(ok)
+        self.assertEqual(actual, 47)
+        self.assertEqual(read_value.call_count, 2)
+        sleep.assert_called_once_with(0.08)
+
+    def test_step_backlight_refuses_unknown_read_and_clamps_at_limits(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.read_mtk_value", return_value=None), \
+             patch("hdrosd.shell") as shell, patch("hdrosd.log"):
+            ok, deployed, actual = hdrosd.step_backlight(5, True)
+        self.assertFalse(ok)
+        self.assertIsNone(actual)
+        shell.assert_not_called()
+
+        for current, delta, expected in ((1, -5, 1), (100, 5, 100), (100, -5, 95)):
+            reads = (current, expected) if expected != current else (current,)
+            with patch("hdrosd.connect", return_value=True), \
+                 patch("hdrosd.os.path.isfile", return_value=True), \
+                 patch("hdrosd.read_mtk_value", side_effect=reads), \
+                 patch("hdrosd.shell", return_value="%s=%d" % (
+                     hdrosd._REGISTER_BACKLIGHT, expected
+                 )) as shell, \
+                 patch("hdrosd.time.sleep"), patch("hdrosd.log"):
+                ok, deployed, actual = hdrosd.step_backlight(delta, True)
+            self.assertTrue(ok)
+            self.assertEqual(actual, expected)
+            if expected == current:
+                shell.assert_not_called()
+            else:
+                shell.assert_called_once()
+                command = shell.call_args.args[0]
+                self.assertIn(hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, expected), command)
+                self.assertIn(
+                    hdrosd.jni_command("batchGet", hdrosd._REGISTER_BACKLIGHT), command
+                )
+                self.assertEqual(shell.call_args.kwargs["timeout"], 10)
 
     def test_backlight_write_changes_only_actual_backlight_register(self):
         with patch("hdrosd.connect", return_value=True), \

@@ -295,19 +295,21 @@ def jni(key, value):
 MTK_BATCH_RESULT = "/sdcard/Download/Mimonitor_Toolbox/.mtk_batch_result.txt"
 
 
-def read_mtk_values(keys):
-    """Read multiple real MTK register values in one helper invocation."""
+def _batch_read_shell_command(keys):
     safe_keys = [key for key in keys if key and all(ch.isalnum() or ch == "_" for ch in key)]
     if not safe_keys:
-        return {}
+        return "", []
     command = (
         "rm -f " + MTK_BATCH_RESULT + "; "
         + jni_command("batchGet", *safe_keys) + " >/dev/null; "
         + "i=0; while [ $i -lt 20 ] && [ ! -f " + MTK_BATCH_RESULT
         + " ]; do sleep 0.05; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
     )
-    output = shell(command, timeout=5)
-    values = {key: None for key in safe_keys}
+    return command, safe_keys
+
+
+def _parse_mtk_values(output, keys):
+    values = {key: None for key in keys}
     for line in output.splitlines():
         if "=" not in line:
             continue
@@ -319,6 +321,14 @@ def read_mtk_values(keys):
         except ValueError:
             pass
     return values
+
+
+def read_mtk_values(keys):
+    """Read multiple real MTK register values in one helper invocation."""
+    command, safe_keys = _batch_read_shell_command(keys)
+    if not safe_keys:
+        return {}
+    return _parse_mtk_values(shell(command, timeout=5), safe_keys)
 
 
 def read_mtk_value(key):
@@ -562,6 +572,55 @@ def set_backlight(value, deployed):
     return True, deployed, actual
 
 
+def step_backlight(delta, deployed, known_connected=False):
+    """Apply queued 5-point steps with a fresh backlight read and one write/readback round-trip."""
+    if (isinstance(delta, bool) or not isinstance(delta, int) or not delta
+            or delta % 5):
+        log("拒绝无效的背光步进：%r" % (delta,))
+        return False, deployed, None
+    if not known_connected and not connect():
+        log("快捷键调节背光失败：显示器 ADB 未连接")
+        return False, deployed, None
+    if not os.path.isfile(JAR):
+        log("快捷键调节背光失败：缺少 MtkDirectTool.jar")
+        return False, False, None
+    if not deployed:
+        deployed = deploy_jar()
+    if not deployed:
+        log("快捷键调节背光失败：MtkDirectTool.jar 部署失败")
+        return False, False, None
+
+    current = read_mtk_value(_REGISTER_BACKLIGHT)
+    if current is None and known_connected:
+        if connect():
+            current = read_mtk_value(_REGISTER_BACKLIGHT)
+    if (isinstance(current, bool) or not isinstance(current, int)
+            or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+        log("快捷键调节背光失败：读不到有效的当前背光值")
+        return False, deployed, None
+    target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+    if target == current:
+        return True, deployed, current
+
+    readback_command, readback_keys = _batch_read_shell_command((_REGISTER_BACKLIGHT,))
+    result = shell(
+        jni(_REGISTER_BACKLIGHT, target) + "; " + readback_command,
+        timeout=10,
+    )
+    if result.startswith("ERR "):
+        log("设置背光命令失败：%s" % result[:120])
+        return False, deployed, None
+    actual = _parse_mtk_values(result, readback_keys).get(_REGISTER_BACKLIGHT)
+    if actual != target:
+        time.sleep(0.08)
+        actual = read_mtk_value(_REGISTER_BACKLIGHT)
+    if actual != target:
+        log("快捷键背光回读不匹配：实际=%s，目标=%d" % (actual, target))
+        return False, deployed, actual
+    log("快捷键背光确认：亮度=%d" % actual)
+    return True, deployed, actual
+
+
 class MonitorAgent:
     def __init__(self, tray):
         self.tray = tray
@@ -575,16 +634,20 @@ class MonitorAgent:
         self.connection_failures = 0
         self.last_hdr = None
         self._brightness_lock = threading.Lock()
+        self._brightness_condition = threading.Condition(self._brightness_lock)
+        self._device_io_lock = threading.RLock()
         self._pending_brightness_steps = 0
         self._brightness_due = 0.0
+        self._brightness_thread = None
 
     def request_brightness_step(self, delta):
-        """Queue an Alt+Arrow step; the current register is read before changing it."""
+        """Queue a five-point hotkey step and wake the dedicated worker immediately."""
         if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-5, 5):
             return False
-        with self._brightness_lock:
+        with self._brightness_condition:
             self._pending_brightness_steps += delta
-            self._brightness_due = time.monotonic() + 0.08
+            self._brightness_due = time.monotonic() + 0.02
+            self._brightness_condition.notify()
         return True
 
     def _apply_pending_brightness(self, now):
@@ -594,32 +657,46 @@ class MonitorAgent:
                 return
             self._pending_brightness_steps = 0
         ok, actual = False, None
+        started = time.monotonic()
         try:
-            snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
-            self.snapshot = snapshot
-            current = snapshot.get("brightness")
-            if (isinstance(current, bool) or not isinstance(current, int)
-                    or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
-                log("快捷键调节背光失败：读不到有效的当前背光值")
-            else:
-                value = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
-                if value == current:
-                    ok, actual = True, current
-                else:
-                    ok, self.deployed, actual = set_backlight(value, self.deployed)
+            with self._device_io_lock:
+                ok, self.deployed, actual = step_backlight(
+                    delta, self.deployed, bool(self.snapshot.get("connected"))
+                )
+                self.snapshot["brightness"] = actual if actual is not None else None
         except Exception as exc:
             log("快捷键调节背光失败：%s" % exc)
-        self.snapshot["brightness"] = actual if actual is not None else None
+        log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))
         if not ok:
             log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
         self._publish(read_hdr())
 
+    def _brightness_worker(self):
+        while not self.stop_event.is_set():
+            with self._brightness_condition:
+                while not self.stop_event.is_set() and not self._pending_brightness_steps:
+                    self._brightness_condition.wait()
+                while not self.stop_event.is_set() and self._pending_brightness_steps:
+                    delay = self._brightness_due - time.monotonic()
+                    if delay <= 0:
+                        break
+                    self._brightness_condition.wait(delay)
+            if self.stop_event.is_set():
+                break
+            self._apply_pending_brightness(time.monotonic())
+
     def start(self):
+        self._brightness_thread = threading.Thread(
+            target=self._brightness_worker, name="Backlight hotkeys", daemon=True
+        )
+        self._brightness_thread.start()
         self.thread = threading.Thread(target=self._run, name="HDR monitor", daemon=True)
         self.thread.start()
 
     def stop(self):
         self.stop_event.set()
+        with self._brightness_condition:
+            self._brightness_condition.notify_all()
 
     def _publish(self, hdr):
         snap = self.snapshot
@@ -635,10 +712,13 @@ class MonitorAgent:
 
     def _refresh(self, now):
         try:
-            self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+            with self._device_io_lock:
+                self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
         except Exception as exc:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
-            self.snapshot = {"connected": False, "color": None, "dimming": None, "brightness": None}
+            with self._device_io_lock:
+                self.snapshot = {"connected": False, "color": None,
+                                 "dimming": None, "brightness": None}
         completed = time.monotonic()
         if self.snapshot.get("connected"):
             self.connection_failures = 0
@@ -658,6 +738,10 @@ class MonitorAgent:
         self._publish(hdr)
 
     def _sync(self, hdr):
+        with self._device_io_lock:
+            self._sync_locked(hdr)
+
+    def _sync_locked(self, hdr):
         if hdr is None or self.stop_event.is_set():
             return
         before = read_hdr()
@@ -700,7 +784,6 @@ class MonitorAgent:
             now = time.monotonic()
             if now >= self.next_refresh:
                 self._refresh(now)
-            self._apply_pending_brightness(time.monotonic())
             hdr = read_hdr()
             sync_due = self.tracker.observe(hdr, time.monotonic())
             if hdr is not None and hdr != self.last_hdr:
