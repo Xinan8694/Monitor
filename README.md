@@ -24,8 +24,7 @@ python hdrosd.py --once         :: 按当前 HDR 状态写一次，去 OSD 看�
 双击 启动.vbs                   :: 打开可见状态面板并自动监测
 ```
 
-双击 `启动.vbs` 会打开状态面板。想开机自启：把 `启动.vbs` 的快捷方式丢进
-`shell:startup`。日志在 `%LOCALAPPDATA%\hdrosd.log`。面板读的是 MTK 寄存器的实际回读值；仅 Android settings 写入成功不再算作同步成功。
+双击 `启动.vbs` 会打开状态面板；点窗口关闭或“退出并清理”会结束本程序启动的 ADB 客户端，并关闭本程序专用的 ADB server（5038 端口，不影响其他工具的默认 5037 server）。想开机自启：把 `启动.vbs` 的快捷方式丢进 `shell:startup`。日志在 `%LOCALAPPDATA%\hdrosd.log`。面板读的是 MTK 寄存器的实际回读值；仅 Android settings 写入成功不再算作同步成功。
 
 想换档位就改常量：`SDR = (3, 0)` / `HDR = (0, 3)`，格式 `(色域, 控光)`：
 

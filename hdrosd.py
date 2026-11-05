@@ -29,6 +29,10 @@ HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
 SETTLE = 1.5           # HDR 切换后等显示器握手再写（秒）
 
+_ADB_GUARD = threading.RLock()
+_ADB_PROCESSES = set()
+_SHUTTING_DOWN = False
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.join(HERE, "MtkDirectTool.jar")          # 5KB，直写 MTK 寄存器
 REMOTE_JAR = "/data/data/mitv.service/cache/MtkDirectTool.jar"
@@ -117,15 +121,61 @@ def read_hdr():
 # ── ADB ────────────────────────────────────────────────────────────
 def adb(*args, timeout=10):
     env = os.environ.copy()
-    env["ANDROID_ADB_SERVER_PORT"] = "5038"   # 独立 server，不和其它 adb 工具抢
-    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+    env["ANDROID_ADB_SERVER_PORT"] = "5038"   # 独立 server，退出时只清理本程序的 server
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
               env=env, text=True, errors="replace")
     if sys.platform == "win32":
         kw["creationflags"] = 0x08000000      # 不弹黑框
     try:
-        return subprocess.run([ADB] + list(args), **kw).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
+        with _ADB_GUARD:
+            if _SHUTTING_DOWN:
+                return "ERR 应用正在退出"
+            process = subprocess.Popen([ADB] + list(args), **kw)
+            _ADB_PROCESSES.add(process)
+        try:
+            output, _ = process.communicate(timeout=timeout)
+            return (output or "").strip()
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+            return "ERR adb 命令超时：" + (output or "").strip()
+        finally:
+            with _ADB_GUARD:
+                _ADB_PROCESSES.discard(process)
+    except OSError as e:
         return "ERR " + str(e)
+
+
+def stop_runtime():
+    """Stop child adb clients and only this app's isolated ADB server (port 5038)."""
+    global _SHUTTING_DOWN
+    with _ADB_GUARD:
+        _SHUTTING_DOWN = True
+        processes = list(_ADB_PROCESSES)
+    for process in processes:
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except OSError:
+            pass
+    for process in processes:
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    env = os.environ.copy()
+    env["ANDROID_ADB_SERVER_PORT"] = "5038"
+    options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+               "env": env, "timeout": 3}
+    if sys.platform == "win32":
+        options["creationflags"] = 0x08000000
+    try:
+        subprocess.run([ADB, "kill-server"], **options)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def serial():
@@ -283,6 +333,7 @@ def panel_run():
     action_var = tk.StringVar(value="启动中")
     auto_var = tk.BooleanVar(value=True)
     busy = {"value": False}
+    closing = {"value": False}
     runtime = {"deployed": False, "last_hdr": None}
 
     outer = ttk.Frame(root, padding=16)
@@ -307,7 +358,9 @@ def panel_run():
     refresh_btn = ttk.Button(buttons, text="读取实际状态")
     refresh_btn.pack(side="left", padx=(0, 6))
     sync_btn = ttk.Button(buttons, text="立即同步")
-    sync_btn.pack(side="left")
+    sync_btn.pack(side="left", padx=(0, 6))
+    exit_btn = ttk.Button(buttons, text="退出并清理")
+    exit_btn.pack(side="left")
     ttk.Label(outer, textvariable=action_var, foreground="#555", wraplength=430).pack(anchor="w", pady=(8, 0))
     ttk.Label(outer, text="核验读取 MTK 寄存器；Android settings 写入成功不等于 OSD 已生效。",
               foreground="#666", wraplength=430).pack(anchor="w", pady=(4, 0))
@@ -362,16 +415,21 @@ def panel_run():
             action_var.set(message)
 
     def run_job(job, on_done):
-        if busy["value"]:
+        if busy["value"] or closing["value"]:
             return
         set_busy(True, "正在读取/同步…")
         def worker():
             try:
                 result = job()
             except Exception as exc:
-                result = {"hdr": read_hdr(), "adb": "状态异常", "color": None,
+                result = {"hdr": None, "adb": "状态异常", "color": None,
                           "dimming": None, "message": "%s: %s" % (type(exc).__name__, exc)}
-            root.after(0, lambda: (set_busy(False), on_done(result)))
+            if closing["value"]:
+                return
+            try:
+                root.after(0, lambda: (set_busy(False), on_done(result)))
+            except tk.TclError:
+                pass
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_status():
@@ -396,6 +454,8 @@ def panel_run():
     sync_btn.configure(command=sync_now)
 
     def poll():
+        if closing["value"]:
+            return
         if not busy["value"]:
             auto_enabled = auto_var.get()
             def job():
@@ -414,6 +474,21 @@ def panel_run():
             run_job(job, show_snapshot)
         root.after(1800, poll)
 
+    def close_panel():
+        if closing["value"]:
+            return
+        closing["value"] = True
+        set_busy(True, "正在关闭并清理本程序的 ADB 后台进程…")
+        def cleanup():
+            stop_runtime()
+            try:
+                root.after(0, root.destroy)
+            except tk.TclError:
+                pass
+        threading.Thread(target=cleanup, daemon=True).start()
+
+    exit_btn.configure(command=close_panel)
+    root.protocol("WM_DELETE_WINDOW", close_panel)
     root.after(150, poll)
     root.mainloop()
     return 0
@@ -421,20 +496,31 @@ def panel_run():
 
 def main():
     if "--discover" in sys.argv:
-        ip = discover()
+        try:
+            ip = discover()
+        finally:
+            stop_runtime()
         print(ip or "没找到，检查显示器 ADB 调试是否开启、是否同网段")
         return 0
     if "--once" in sys.argv:
         hdr = read_hdr()
         if hdr is None:
             print("读不到 HDR 状态（需要 Windows 10 1709+），可用 `python hdrosd.py sdr / hdr` 强制")
+            stop_runtime()
             return 1
         cs, ld = HDR if hdr else SDR
-        ok, _ = apply(cs, ld, False)
+        try:
+            ok, _ = apply(cs, ld, False)
+        finally:
+            stop_runtime()
         return 0 if ok else 1
     if len(sys.argv) > 1 and sys.argv[1] in ("sdr", "hdr"):
         cs, ld = HDR if sys.argv[1] == "hdr" else SDR
-        return 0 if apply(cs, ld, False)[0] else 1
+        try:
+            ok, _ = apply(cs, ld, False)
+        finally:
+            stop_runtime()
+        return 0 if ok else 1
     if sys.platform != "win32":
         print("常驻需要 Windows；诊断用 --discover / --once")
         return 1
