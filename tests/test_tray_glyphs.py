@@ -10,8 +10,9 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.glyph_for_mode(None), "?")
         self.assertEqual(tray_icon.glyph_for_mode("other"), "?")
 
-    def test_uses_windows_segoe_ui_font(self):
-        self.assertEqual(tray_icon.FONT_FACE, "Segoe UI")
+    def test_uses_white_microsoft_ui_font(self):
+        self.assertEqual(tray_icon.FONT_FACE, "Microsoft YaHei UI")
+        self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
 
 
 if __name__ == "__main__":
