@@ -27,6 +27,7 @@ WM_TIMER = 0x0113
 WM_NCHITTEST = 0x0084
 WM_APP_BRIGHTNESS = 0x8002
 HUD_TIMER = 21
+TRAY_RETRY_TIMER = 22
 HUD_TIMEOUT_MS = 1800
 
 NIM_ADD = 0x00000000
@@ -223,6 +224,7 @@ class WindowsTray:
         self._status = "?  分区控光:?  亮度:?"
         self._mode = None
         self._brightness_step_callback = None
+        self._error_logger = None
         self._hotkeys = {}
         self._hud_hwnd = None
         self._hud_value = None
@@ -250,6 +252,7 @@ class WindowsTray:
             self._icons[key] = icon
 
         self._hinstance = self._kernel32.GetModuleHandleW(None)
+        self._hwnd = None  # CreateWindowExW sends messages before returning.
         self._taskbar_created = 0
         self._wndproc = _WNDPROC(self._window_proc)
         wc = WNDCLASSW()
@@ -611,21 +614,37 @@ class WindowsTray:
         return (prefix + separator + str(value))[:127] if separator else status
 
     def _tip_worker(self):
-        """Coalesce tooltip changes off the hotkey/UI and device threads."""
+        """Coalesce tooltip updates, and survive transient shell failures."""
         while True:
             self._tip_event.wait()
             self._tip_event.clear()
-            with self._notify_lock:
+            try:
+                with self._notify_lock:
+                    with self._lock:
+                        if self._closed:
+                            return
+                        if not self._added:
+                            continue
+                        self._apply_icon_and_tip()
+                        self._nid.uFlags = NIF_TIP
+                        notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
+                        self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+                    self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(notification))
+            except Exception as exc:
+                logger = getattr(self, "_error_logger", None)
+                if logger:
+                    try:
+                        logger("托盘提示更新异常，稍后重试：%s: %s" % (type(exc).__name__, exc))
+                    except Exception:
+                        pass
                 with self._lock:
                     if self._closed:
                         return
-                    if not self._added:
-                        continue
-                    self._apply_icon_and_tip()
-                    self._nid.uFlags = NIF_TIP
-                    notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
-                    self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(notification))
+                self._tip_event.wait(1.0)
+                self._tip_event.set()
+
+    def set_error_logger(self, logger):
+        self._error_logger = logger
 
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback
@@ -738,13 +757,28 @@ class WindowsTray:
         if command == CMD_EXIT:
             self._user32.PostQuitMessage(0)
 
+    def _restore_tray_icon(self):
+        """Explorer may not be ready on TaskbarCreated; retry until added."""
+        with self._lock:
+            if self._closed:
+                return
+            self._apply_icon_and_tip()
+            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
+        added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(notification)))
+        with self._lock:
+            self._added = added
+        if added:
+            self._user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER)
+        else:
+            self._user32.SetTimer(self._hwnd, TRAY_RETRY_TIMER, 2000, None)
+
     def _window_proc(self, hwnd, message, wparam, lparam):
         if hwnd == self._hwnd and self._taskbar_created and message == self._taskbar_created:
             if self._added:
                 self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
-            self._apply_icon_and_tip()
-            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-            self._added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)))
+            self._added = False
+            self._restore_tray_icon()
             return 0
         if hwnd == self._hwnd and message == WM_APP_TRAY:
             event = lparam & 0xFFFF
@@ -753,6 +787,9 @@ class WindowsTray:
             return 0
         if hwnd == self._hwnd and message == WM_APP_BRIGHTNESS:
             self._show_brightness_hud(int(wparam), int(lparam))
+            return 0
+        if hwnd == self._hwnd and message == WM_TIMER and wparam == TRAY_RETRY_TIMER:
+            self._restore_tray_icon()
             return 0
         if hwnd == self._hwnd and message == WM_TIMER and wparam == HUD_TIMER:
             self._user32.KillTimer(hwnd, HUD_TIMER)
@@ -769,6 +806,7 @@ class WindowsTray:
             return 0
         if hwnd == self._hwnd and message == WM_DESTROY:
             self._user32.KillTimer(hwnd, HUD_TIMER)
+            self._user32.KillTimer(hwnd, TRAY_RETRY_TIMER)
             if self._hud_hwnd:
                 self._user32.DestroyWindow(self._hud_hwnd)
                 self._hud_hwnd = None
