@@ -21,6 +21,25 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 20, 20))
         self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (32, 32, 27, 27))
 
+    def test_normalizes_actual_ink_height_without_widening(self):
+        width = height = 24
+        pixels = bytearray(width * height * 4)
+        for y in range(7, 18):
+            for x in range(3, 21):
+                i = (y * width + x) * 4
+                pixels[i:i + 3] = b"\xff\xff\xff"
+        tray_icon.normalize_label_pixels(pixels, width, height)
+        visible = [(x, y) for y in range(height) for x in range(width)
+                   if pixels[(y * width + x) * 4 + 3] >= 32]
+        self.assertEqual((min(x for x, y in visible), max(x for x, y in visible)), (3, 20))
+        self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (5, 17))
+        self.assertTrue(all(pixels[i] == pixels[i + 3] for i in range(0, len(pixels), 4)))
+
+    def test_empty_ink_is_safe(self):
+        pixels = bytearray(24 * 24 * 4)
+        tray_icon.normalize_label_pixels(pixels, 24, 24)
+        self.assertFalse(any(pixels))
+
     def test_global_hotkeys_are_alt_arrows_with_five_point_steps(self):
         self.assertEqual(tray_icon.MOD_ALT, 0x0001)
         self.assertEqual((tray_icon.VK_UP, tray_icon.VK_DOWN), (0x26, 0x28))

@@ -145,6 +145,39 @@ def icon_layout_for_metrics(small_width, small_height):
     return width, height, font_size, unknown_font_size
 
 
+def normalize_label_pixels(pixels, width, height):
+    """Center visible ink and target ENG's roughly 13/24 pixel height at 150%.
+
+    GDI font cell metrics include leading and vary by glyph. Measure the actual
+    rasterized ink instead; only expand vertically, keeping the original width.
+    """
+    source = bytes(pixels)
+    rows = [y for y in range(height) if any(
+        max(source[(y * width + x) * 4:(y * width + x) * 4 + 3]) >= 32
+        for x in range(width)
+    )]
+    if not rows:
+        return
+    top, bottom = rows[0], rows[-1]
+    ink_height = bottom - top + 1
+    target = min(height, max(ink_height, round(height * 13 / 24)))
+    dest_top = (height - target) // 2
+    pixels[:] = bytes(len(pixels))
+    for dy in range(target):
+        # Linear sampling preserves the GDI antialiasing when increasing height.
+        src_y = top + ((dy + 0.5) * ink_height / target - 0.5)
+        src_y = max(top, min(bottom, src_y))
+        y0 = int(src_y)
+        y1 = min(bottom, y0 + 1)
+        fraction = src_y - y0
+        for x in range(width):
+            i0, i1 = (y0 * width + x) * 4, (y1 * width + x) * 4
+            value = round(max(source[i0:i0 + 3]) * (1 - fraction)
+                          + max(source[i1:i1 + 3]) * fraction)
+            out = ((dest_top + dy) * width + x) * 4
+            pixels[out:out + 4] = bytes((value, value, value, value))
+
+
 def _enable_per_monitor_dpi_awareness():
     """Request physical-pixel metrics before creating the tray HWND or icons."""
     try:
@@ -327,6 +360,8 @@ class WindowsTray:
         self._gdi32.GetTextExtentPoint32W.restype = ctypes.c_int
         self._gdi32.GetTextMetricsW.argtypes = [P, ctypes.POINTER(TEXTMETRICW)]
         self._gdi32.GetTextMetricsW.restype = ctypes.c_int
+        self._gdi32.GdiFlush.argtypes = []
+        self._gdi32.GdiFlush.restype = ctypes.c_int
 
     def _icon_layout_for_current_dpi(self):
         dpi = 96
@@ -376,7 +411,7 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
-            # Prefer natural width, then try up to two pixels less average width.
+            # Prefer natural width, then try one pixel less average width.
             # Measure each candidate to avoid clipping at the icon edges.
             for size in range(font_size, 5, -1):
                 candidate = self._gdi32.CreateFontW(
@@ -401,7 +436,7 @@ class WindowsTray:
                 if not measured:
                     return None
                 if can_condense:
-                    for reduction in (1, 2):
+                    for reduction in (1,):
                         if metrics.tmAveCharWidth <= reduction:
                             break
                         candidate = self._gdi32.CreateFontW(
@@ -427,17 +462,13 @@ class WindowsTray:
                 return None
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
             self._gdi32.SetTextColor(dc, color_ref)
-            # Move the visual center slightly up at high DPI.
-            offset = max(1, round(height / 24))
-            rect = RECT(0, -offset, width, height - offset)
+            rect = RECT(0, 0, width, height)
             flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
             self._user32.DrawTextW(dc, glyph, len(glyph), ctypes.byref(rect), flags)
 
+            self._gdi32.GdiFlush()
             pixels = (ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)
-            for i in range(0, len(pixels), 4):
-                alpha = max(pixels[i], pixels[i + 1], pixels[i + 2])
-                pixels[i] = pixels[i + 1] = pixels[i + 2] = alpha
-                pixels[i + 3] = alpha
+            normalize_label_pixels(pixels, width, height)
 
             mask_stride = ((width + 15) // 16) * 2
             mask_bits = (ctypes.c_ubyte * (height * mask_stride))()
