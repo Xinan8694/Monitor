@@ -34,15 +34,14 @@ python hdrosd.py --once         :: 按当前 HDR 状态写一次，去 OSD 看�
 ## 原理（两句）
 
 DDC/CI 不含色域和分区控光，只能走显示器内置系统的无线 ADB。用
-`DisplayConfigGetDeviceInfo` 读 Windows HDR，状态翻转后等 1.5 秒，再通过 `adb shell`
+`DisplayConfigGetDeviceInfo` 每 250 毫秒检测 Windows HDR，状态翻转后短等 0.5 秒，再通过 `adb shell`
 直写两个 MTK 寄存器 + 写 4 个 Android settings 键 + 发一次画质刷新广播，最后回读确认。
-面板持续显示寄存器回读状态；检测到 Windows HDR 翻转时自动写入，也可以手动“立即同步”。写入后会读取 MTK 寄存器核验，不能确认就明确显示未确认。JNI 回读思路参考 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox/releases/tag/v2.9.2)。
+面板每 250 毫秒检查 Windows HDR 状态，寄存器状态每 4 秒刷新一次；检测到 HDR 翻转后短等 0.5 秒并自动同步。两个 MTK 寄存器通过一次 batchGet 批量回读，不能确认就明确显示未确认。JNI 回读思路参考 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox/releases/tag/v2.9.2)。
 
 `MtkDirectTool.jar`（5 KB）是直写寄存器用的 helper，来自
 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT，
 其 README 说明原出自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)）。
-第一次连接会 push 到显示器缓存。**没有使用那些工具箱的程序代码**。不想带这个文件就把它删掉，
-程序会退化成只写 settings（这台固件上可能只改菜单数字、不改实际画面）。
+第一次连接会 push 到显示器缓存。桌面界面仍是本项目的小面板，寄存器回读协议参考上述项目。请保留此文件；缺少 helper 时程序会明确报错，不会把 settings-only 写入冒充为成功。
 
 ## 出问题
 

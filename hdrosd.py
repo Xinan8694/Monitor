@@ -13,7 +13,6 @@ HDR 开关 -> 显示器色域 / 分区控光（Redmi G Pro 32U）
 
 import ctypes
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -27,7 +26,9 @@ ADB = "adb"            # adb.exe 路径，或放进 PATH
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
-SETTLE = 1.5           # HDR 切换后等显示器握手再写（秒）
+SETTLE = 0.5           # HDR 切换后短暂等待显示器完成握手（秒）
+HDR_POLL_MS = 250      # Windows HDR 状态轮询间隔
+STATUS_REFRESH_SEC = 4.0  # 寄存器状态刷新间隔，避免频繁访问 ADB
 
 _ADB_GUARD = threading.RLock()
 _ADB_PROCESSES = set()
@@ -182,8 +183,8 @@ def serial():
     return "%s:5555" % MONITOR_IP
 
 
-def shell(cmd):
-    return adb("-s", serial(), "shell", cmd)
+def shell(cmd, timeout=10):
+    return adb("-s", serial(), "shell", cmd, timeout=timeout)
 
 
 def discover():
@@ -241,16 +242,38 @@ def jni(key, value):
     return jni_command("set", key, value, 3)
 
 
+MTK_BATCH_RESULT = "/sdcard/Download/Mimonitor_Toolbox/.mtk_batch_result.txt"
+
+
+def read_mtk_values(keys):
+    """Read multiple real MTK register values in one helper invocation."""
+    safe_keys = [key for key in keys if key and all(ch.isalnum() or ch == "_" for ch in key)]
+    if not safe_keys:
+        return {}
+    command = (
+        "rm -f " + MTK_BATCH_RESULT + "; "
+        + jni_command("batchGet", *safe_keys) + " >/dev/null; "
+        + "i=0; while [ $i -lt 20 ] && [ ! -f " + MTK_BATCH_RESULT
+        + " ]; do sleep 0.05; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
+    )
+    output = shell(command, timeout=5)
+    values = {key: None for key in safe_keys}
+    for line in output.splitlines():
+        if "=" not in line:
+            continue
+        key, raw = line.strip().split("=", 1)
+        if key not in values or raw.startswith("ERROR"):
+            continue
+        try:
+            values[key] = int(raw)
+        except ValueError:
+            pass
+    return values
+
+
 def read_mtk_value(key):
-    """Read an actual MTK register value from the helper's logcat result."""
-    shell("logcat -c")
-    shell(jni_command("get", key))
-    time.sleep(0.8)
-    output = shell("logcat -d -s MtkDirectTool:D")
-    match = re.search(r"RESULT: GET\s+" + re.escape(key) + r"\s*=\s*(-?\d+)", output)
-    if not match:
-        return None
-    return int(match.group(1))
+    """Compatibility wrapper for one register; prefer read_mtk_values for batches."""
+    return read_mtk_values([key]).get(key)
 
 
 def deploy_jar():
@@ -282,17 +305,21 @@ def apply(cs, ld, deployed):
     cmds += ["settings put global %s %d" % (k, cs) for k in KEYS_CS]
     cmds += ["settings put global %s %d" % (k, ld) for k in KEYS_LD]
     cmds.append(BROADCAST)
-    for cmd in cmds:
-        result = shell(cmd)
-        if result.startswith("ERR "):
-            log("写入失败：%s" % result[:120])
-            return False, False
+    result = shell("; ".join(cmds), timeout=15)
+    if result.startswith("ERR "):
+        log("写入失败：%s" % result[:120])
+        return False, False
 
-    time.sleep(0.4)
-    settings_ok = (shell("settings get global " + KEYS_CS[0]) == str(cs)
-                   and shell("settings get global " + KEYS_LD[0]) == str(ld))
-    actual_cs = read_mtk_value("g_video__vid_gamut_mapping_mode")
-    actual_ld = read_mtk_value("g_video__vid_local_dimming")
+    time.sleep(0.15)
+    settings_output = shell(
+        "settings get global %s; settings get global %s" % (KEYS_CS[0], KEYS_LD[0]),
+        timeout=5,
+    )
+    settings_values = [line.strip() for line in settings_output.splitlines() if line.strip()]
+    settings_ok = settings_values[-2:] == [str(cs), str(ld)]
+    actual = read_mtk_values(("g_video__vid_gamut_mapping_mode", "g_video__vid_local_dimming"))
+    actual_cs = actual.get("g_video__vid_gamut_mapping_mode")
+    actual_ld = actual.get("g_video__vid_local_dimming")
     registers_ok = actual_cs == cs and actual_ld == ld
     if not settings_ok:
         log("Android settings 回读不一致")
@@ -334,7 +361,7 @@ def panel_run():
     auto_var = tk.BooleanVar(value=True)
     busy = {"value": False}
     closing = {"value": False}
-    runtime = {"deployed": False, "last_hdr": None}
+    runtime = {"deployed": False, "last_hdr": None, "last_status": 0.0}
 
     outer = ttk.Frame(root, padding=16)
     outer.pack(fill="both", expand=True)
@@ -362,8 +389,8 @@ def panel_run():
     exit_btn = ttk.Button(buttons, text="退出并清理")
     exit_btn.pack(side="left")
     ttk.Label(outer, textvariable=action_var, foreground="#555", wraplength=430).pack(anchor="w", pady=(8, 0))
-    ttk.Label(outer, text="核验读取 MTK 寄存器；Android settings 写入成功不等于 OSD 已生效。",
-              foreground="#666", wraplength=430).pack(anchor="w", pady=(4, 0))
+    ttk.Label(outer, text="HDR 色域“自动”(0)由显示器固件按输入信号决定，不是固定 sRGB/AdobeRGB。核验读取 MTK 实际寄存器。",
+              foreground="#666", wraplength=490).pack(anchor="w", pady=(4, 0))
 
     def show_snapshot(snapshot):
         hdr = snapshot.get("hdr")
@@ -400,8 +427,9 @@ def panel_run():
             return {"hdr": hdr, "adb": "已连接", "color": None, "dimming": None,
                     "message": "ADB 已连接，但 MtkDirectTool.jar 部署失败"}
         model = shell("getprop ro.product.model") or "设备已连接"
-        color_value = read_mtk_value("g_video__vid_gamut_mapping_mode")
-        dimming_value = read_mtk_value("g_video__vid_local_dimming")
+        actual = read_mtk_values(("g_video__vid_gamut_mapping_mode", "g_video__vid_local_dimming"))
+        color_value = actual.get("g_video__vid_gamut_mapping_mode")
+        dimming_value = actual.get("g_video__vid_local_dimming")
         return {"hdr": hdr, "adb": "已连接：" + model,
                 "color": color_value, "dimming": dimming_value,
                 "message": "状态已从显示器寄存器读取"}
@@ -433,7 +461,12 @@ def panel_run():
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_status():
-        run_job(lambda: collect_snapshot(read_hdr()), show_snapshot)
+        def job():
+            hdr = read_hdr()
+            snapshot = collect_snapshot(hdr)
+            runtime["last_status"] = time.monotonic()
+            return snapshot
+        run_job(job, show_snapshot)
 
     def sync_now():
         def job():
@@ -446,6 +479,7 @@ def panel_run():
             runtime["deployed"] = deployed
             runtime["last_hdr"] = hdr
             snapshot = collect_snapshot(hdr)
+            runtime["last_status"] = time.monotonic()
             snapshot["message"] = "同步与寄存器回读成功" if ok else "写入后寄存器未达到目标；请看上方核验值"
             return snapshot
         run_job(job, show_snapshot)
@@ -457,22 +491,29 @@ def panel_run():
         if closing["value"]:
             return
         if not busy["value"]:
-            auto_enabled = auto_var.get()
-            def job():
+            try:
                 hdr = read_hdr()
-                note = "状态已读取"
-                if auto_enabled and hdr is not None and hdr != runtime["last_hdr"]:
-                    time.sleep(SETTLE)
-                    cs, ld = HDR if hdr else SDR
-                    ok, deployed = apply(cs, ld, runtime["deployed"])
-                    runtime["deployed"] = deployed
-                    runtime["last_hdr"] = hdr
-                    note = "HDR 状态变化：" + ("已同步" if ok else "同步未确认，请看寄存器回读")
-                snapshot = collect_snapshot(hdr)
-                snapshot["message"] = note if note != "状态已读取" else snapshot.get("message", note)
-                return snapshot
-            run_job(job, show_snapshot)
-        root.after(1800, poll)
+            except Exception:
+                hdr = None
+            auto_enabled = auto_var.get()
+            hdr_changed = auto_enabled and hdr is not None and hdr != runtime["last_hdr"]
+            status_due = time.monotonic() - runtime["last_status"] >= STATUS_REFRESH_SEC
+            if hdr_changed or status_due:
+                def job():
+                    note = "状态已读取"
+                    if hdr_changed:
+                        time.sleep(SETTLE)
+                        cs, ld = HDR if hdr else SDR
+                        ok, deployed = apply(cs, ld, runtime["deployed"])
+                        runtime["deployed"] = deployed
+                        runtime["last_hdr"] = hdr
+                        note = "HDR 状态变化：" + ("已同步" if ok else "同步未确认，请看寄存器回读")
+                    snapshot = collect_snapshot(hdr)
+                    runtime["last_status"] = time.monotonic()
+                    snapshot["message"] = note if note != "状态已读取" else snapshot.get("message", note)
+                    return snapshot
+                run_job(job, show_snapshot)
+        root.after(HDR_POLL_MS, poll)
 
     def close_panel():
         if closing["value"]:
