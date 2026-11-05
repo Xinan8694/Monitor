@@ -7,7 +7,7 @@ Windows HDR 开关一变，自动把 Redmi G Pro 32U 的两项设置切过去：
 | 关 | sRGB | 关 |
 | 开 | 自动 | 高 |
 
-**其它设置一律不碰**。[`hdrosd.py`](hdrosd.py) 使用 Python 标准库 Tkinter 提供一个小状态面板：显示 Windows HDR 状态、ADB 连接、显示器色域/分区控光的 MTK 寄存器实读值，并提供“读取实际状态”和“立即同步”按钮。默认勾选 HDR 切换时自动同步。
+**其它设置一律不碰**。[`hdrosd.py`](hdrosd.py) 使用 Python 标准库 Tkinter 提供一个小状态面板：显示 Windows HDR 状态、ADB 连接、显示器色域/分区控光的 MTK 寄存器实读值。默认自动跟随稳定的 Windows HDR 状态；状态不确定时不会写成 SDR。
 
 ## 准备
 
@@ -33,10 +33,8 @@ python hdrosd.py --once         :: 按当前 HDR 状态写一次，去 OSD 看�
 
 ## 原理（两句）
 
-DDC/CI 不含色域和分区控光，只能走显示器内置系统的无线 ADB。用
-`DisplayConfigGetDeviceInfo` 每 250 毫秒检测 Windows HDR，状态翻转后短等 0.5 秒，再通过 `adb shell`
-直写两个 MTK 寄存器 + 写 4 个 Android settings 键 + 发一次画质刷新广播，最后回读确认。
-面板每 250 毫秒检查 Windows HDR 状态，寄存器状态每 4 秒刷新一次；检测到 HDR 翻转后短等 0.5 秒并自动同步。两个 MTK 寄存器通过一次 batchGet 批量回读，不能确认就明确显示未确认。JNI 回读思路参考 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox/releases/tag/v2.9.2)。
+DDC/CI 不含色域和分区控光，只能走显示器内置系统的无线 ADB。程序用 `DisplayConfigGetDeviceInfo` 读取 Windows HDR 状态，再通过 `adb shell` 直写两个 MTK 寄存器和 4 个 Android settings 键，最后发画质刷新广播。
+面板每 250 毫秒检查 HDR；同一状态连续稳定 0.5 秒才同步，并在写入前后复查，来回切换时丢弃过期写入。两个 MTK 寄存器通过一次 batchGet 批量回读；不匹配时自动退避重试。寄存器状态每 4 秒刷新一次。JNI 回读思路参考 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox/releases/tag/v2.9.2)。
 
 `MtkDirectTool.jar`（5 KB）是直写寄存器用的 helper，来自
 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT，
