@@ -43,9 +43,9 @@ HOTKEY_STEP = 5
 SM_CXSMICON = 49
 SM_CYSMICON = 50
 FONT_FACE = "Segoe UI"
-FONT_SIZE_SCALE = 0.72
-FONT_WIDTH_SCALE = 0.57
-UNKNOWN_FONT_SIZE_SCALE = 0.95
+FONT_SIZE_SCALE = 0.85
+# Three letters must fit the square notification icon; use a condensed font.
+FONT_AVERAGE_WIDTH_SCALE = 0.30
 FONT_WEIGHT = 400
 ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
@@ -127,9 +127,8 @@ def icon_layout_for_metrics(small_width, small_height):
     """Match Explorer's DPI-scaled small-icon canvas and fit the full mode label."""
     width = max(16, int(small_width))
     height = max(16, int(small_height))
-    font_size = max(9, min(round(height * FONT_SIZE_SCALE),
-                           round(width * FONT_WIDTH_SCALE)))
-    unknown_font_size = max(font_size + 2, round(height * UNKNOWN_FONT_SIZE_SCALE))
+    font_size = max(9, round(height * FONT_SIZE_SCALE))
+    unknown_font_size = font_size
     return width, height, font_size, unknown_font_size
 
 
@@ -360,7 +359,8 @@ class WindowsTray:
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
             font = self._gdi32.CreateFontW(
-                -font_size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                -font_size, (0 if glyph == "?" else max(1, round(width * FONT_AVERAGE_WIDTH_SCALE))),
+                0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                 ANTIALIASED_QUALITY, 0, FONT_FACE,
             )
             if not font:

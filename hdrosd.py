@@ -572,8 +572,8 @@ def set_backlight(value, deployed):
     return True, deployed, actual
 
 
-def step_backlight(delta, deployed, known_connected=False):
-    """Apply queued 5-point steps with a fresh backlight read and one write/readback round-trip."""
+def step_backlight(delta, deployed, known_connected=False, current=None):
+    """Use a confirmed snapshot when available; always verify the resulting write."""
     if (isinstance(delta, bool) or not isinstance(delta, int) or not delta
             or delta % 5):
         log("拒绝无效的背光步进：%r" % (delta,))
@@ -590,7 +590,9 @@ def step_backlight(delta, deployed, known_connected=False):
         log("快捷键调节背光失败：MtkDirectTool.jar 部署失败")
         return False, False, None
 
-    current = read_mtk_value(_REGISTER_BACKLIGHT)
+    if (not known_connected or isinstance(current, bool) or not isinstance(current, int)
+            or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+        current = read_mtk_value(_REGISTER_BACKLIGHT)
     if current is None and known_connected:
         if connect():
             current = read_mtk_value(_REGISTER_BACKLIGHT)
@@ -646,7 +648,7 @@ class MonitorAgent:
             return False
         with self._brightness_condition:
             self._pending_brightness_steps += delta
-            self._brightness_due = time.monotonic() + 0.02
+            self._brightness_due = time.monotonic()
             self._brightness_condition.notify()
         return True
 
@@ -661,7 +663,8 @@ class MonitorAgent:
         try:
             with self._device_io_lock:
                 ok, self.deployed, actual = step_backlight(
-                    delta, self.deployed, bool(self.snapshot.get("connected"))
+                    delta, self.deployed, bool(self.snapshot.get("connected")),
+                    self.snapshot.get("brightness")
                 )
                 self.snapshot["brightness"] = actual if actual is not None else None
         except Exception as exc:
