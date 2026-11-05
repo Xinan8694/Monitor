@@ -1,4 +1,4 @@
-"""Minimal Win32 tray icon using the Windows Segoe UI font."""
+"""Minimal Win32 tray icon with white Microsoft YaHei UI glyphs."""
 import ctypes
 import sys
 import threading
@@ -35,8 +35,8 @@ TPM_RIGHTBUTTON = 0x00000002
 
 CMD_CLOSE = 1001
 ICON_SIZE = 32
-FONT_FACE = "Segoe UI"
-COLOR_WINDOWTEXT = 8
+FONT_FACE = "Microsoft YaHei UI"
+ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
 BI_RGB = 0
 ANTIALIASED_QUALITY = 4
@@ -113,7 +113,7 @@ def glyph_for_mode(mode):
 
 
 class WindowsTray:
-    """Text-only S/H/? tray icon in Segoe UI; context menu contains only Close."""
+    """White Microsoft YaHei UI S/H/? glyphs; context menu contains only Close."""
 
     def __init__(self):
         if sys.platform != "win32":
@@ -135,7 +135,7 @@ class WindowsTray:
             icon = self._create_text_icon(glyph)
             if not icon:
                 self._destroy_icons()
-                raise RuntimeError("Unable to render the Segoe UI tray glyph: %s" % glyph)
+                raise RuntimeError("Unable to render the Microsoft YaHei UI tray glyph: %s" % glyph)
             self._owned_icons.append(icon)
             self._icons[key] = icon
 
@@ -209,8 +209,6 @@ class WindowsTray:
         self._user32.DestroyWindow.restype = ctypes.c_int
         self._user32.DestroyIcon.argtypes = [P]
         self._user32.DestroyIcon.restype = ctypes.c_int
-        self._user32.GetSysColor.argtypes = [INT]
-        self._user32.GetSysColor.restype = DWORD
         self._user32.DrawTextW.argtypes = [P, ctypes.c_wchar_p, INT,
                                            ctypes.POINTER(RECT), UINT]
         self._user32.DrawTextW.restype = INT
@@ -241,7 +239,7 @@ class WindowsTray:
         self._gdi32.CreateFontW.restype = P
 
     def _create_text_icon(self, glyph):
-        """Render a plain Segoe UI glyph on a transparent 32px icon canvas."""
+        """Render a plain white Microsoft YaHei UI glyph on a transparent icon."""
         dc = bitmap = mask = font = None
         old_bitmap = old_font = None
         try:
@@ -262,14 +260,12 @@ class WindowsTray:
             if not bitmap or not bits:
                 return None
 
-            color_ref = int(self._user32.GetSysColor(COLOR_WINDOWTEXT))
-            target = (color_ref & 0xFF, (color_ref >> 8) & 0xFF, (color_ref >> 16) & 0xFF)
-            light_text = sum(target) >= 3 * 128
-            ctypes.memset(bits, 0 if light_text else 255, ICON_SIZE * ICON_SIZE * 4)
+            color_ref = ICON_TEXT_COLOR
+            ctypes.memset(bits, 0, ICON_SIZE * ICON_SIZE * 4)
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font = self._gdi32.CreateFontW(
-                -25, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                -25, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                 ANTIALIASED_QUALITY, 0, FONT_FACE,
             )
             if not font:
@@ -282,16 +278,10 @@ class WindowsTray:
             self._user32.DrawTextW(dc, glyph, 1, ctypes.byref(rect), flags)
 
             pixels = (ctypes.c_ubyte * (ICON_SIZE * ICON_SIZE * 4)).from_address(bits.value)
-            target_avg = max(1.0, sum(target) / 3.0)
             for i in range(0, len(pixels), 4):
-                blue, green, red = pixels[i], pixels[i + 1], pixels[i + 2]
-                avg = (red + green + blue) / 3.0
-                coverage = avg / target_avg if light_text else (255.0 - avg) / max(1.0, 255.0 - target_avg)
-                alpha = max(0.0, min(1.0, coverage))
-                pixels[i] = round(target[2] * alpha)
-                pixels[i + 1] = round(target[1] * alpha)
-                pixels[i + 2] = round(target[0] * alpha)
-                pixels[i + 3] = round(255 * alpha)
+                alpha = max(pixels[i], pixels[i + 1], pixels[i + 2])
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = alpha
+                pixels[i + 3] = alpha
 
             mask_bits = (ctypes.c_ubyte * (ICON_SIZE * ((ICON_SIZE + 15) // 16 * 2)))()
             mask = self._gdi32.CreateBitmap(
