@@ -17,9 +17,9 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
         self.assertEqual(tray_icon.FONT_SIZE_SCALE, 0.85)
         self.assertEqual(tray_icon.FONT_WEIGHT, 400)
-        self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (16, 16, 14, 14))
-        self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 20, 20))
-        self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (32, 32, 27, 27))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (17, 16, 14, 14))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (25, 24, 20, 20))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (33, 32, 27, 27))
 
     def test_normalizes_actual_ink_height_without_widening(self):
         width = height = 24

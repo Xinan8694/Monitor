@@ -138,7 +138,9 @@ def glyph_for_mode(mode):
 
 def icon_layout_for_metrics(small_width, small_height):
     """Match Explorer's DPI-scaled small-icon canvas and fit the full mode label."""
-    width = max(16, int(small_width))
+    # Experimental: one physical pixel wider than Explorer's small-icon metric.
+    # Explorer may rescale this back to its own notification-area slot.
+    width = max(16, int(small_width)) + 1
     height = max(16, int(small_height))
     font_size = max(9, round(height * FONT_SIZE_SCALE))
     unknown_font_size = font_size
