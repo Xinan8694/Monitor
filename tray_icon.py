@@ -29,8 +29,6 @@ NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
 
 MF_STRING = 0x00000000
-MF_SEPARATOR = 0x00000800
-MF_GRAYED = 0x00000001
 TPM_RETURNCMD = 0x00000100
 TPM_RIGHTBUTTON = 0x00000002
 
@@ -40,8 +38,7 @@ LR_DEFAULTSIZE = 0x0040
 IDI_ERROR = 32513
 IDI_WARNING = 32515
 IDI_INFORMATION = 32516
-CMD_STATUS = 1001
-CMD_EXIT = 1002
+CMD_EXIT = 1001
 
 
 class POINT(ctypes.Structure):
@@ -80,13 +77,13 @@ _WNDPROC = _CALL(LRESULT, HANDLE, UINT, WPARAM, LPARAM)
 
 
 class WindowsTray:
-    """A tiny tray icon: S for SDR, H for HDR, with only status and exit in its menu."""
+    """A tiny tray icon: S for SDR, H for HDR, with only Close in its menu."""
 
     def __init__(self):
         if sys.platform != "win32":
             raise OSError("Windows notification area is only available on Windows")
         self._lock = threading.RLock()
-        self._status = "Windows HDR 状态读取中"
+        self._status = "?，分区控光：?，亮度：?"
         self._mode = None
         self._kind = "warn"
         self._added = False
@@ -216,11 +213,7 @@ class WindowsTray:
         menu = self._user32.CreatePopupMenu()
         if not menu:
             return
-        with self._lock:
-            status = self._status
-        self._user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_STATUS, status)
-        self._user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        self._user32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "退出并清理")
+        self._user32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "关闭")
         point = POINT()
         self._user32.GetCursorPos(ctypes.byref(point))
         self._user32.SetForegroundWindow(self._hwnd)

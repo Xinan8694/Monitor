@@ -504,6 +504,8 @@ def enable_kill_on_close_job():
 
 _REGISTER_CS = "g_video__vid_gamut_mapping_mode"
 _REGISTER_LD = "g_video__vid_local_dimming"
+_REGISTER_BACKLIGHT = "g_disp__disp_back_light"
+_DIMMING_LABELS = {0: "关", 1: "低", 2: "中", 3: "高"}
 
 
 def profile_matches(snapshot, hdr):
@@ -514,18 +516,18 @@ def profile_matches(snapshot, hdr):
 
 
 def collect_monitor_snapshot(deployed):
-    """Read connection and actual registers; never infer success from settings alone."""
+    """Read connection and actual MTK values, including the backlight percentage."""
     if not connect():
-        return {"connected": False, "model": "未连接", "color": None, "dimming": None}, deployed
+        return {"connected": False, "color": None, "dimming": None, "brightness": None}, deployed
     if not deployed:
         deployed = deploy_jar()
     if not deployed:
-        return {"connected": True, "model": "ADB 已连接，helper 部署失败",
-                "color": None, "dimming": None}, False
-    model = shell("getprop ro.product.model", timeout=4) or "设备已连接"
-    actual = read_mtk_values((_REGISTER_CS, _REGISTER_LD))
-    return {"connected": True, "model": model,
-            "color": actual.get(_REGISTER_CS), "dimming": actual.get(_REGISTER_LD)}, deployed
+        return {"connected": True, "color": None, "dimming": None,
+                "brightness": None}, False
+    actual = read_mtk_values((_REGISTER_CS, _REGISTER_LD, _REGISTER_BACKLIGHT))
+    return {"connected": True, "color": actual.get(_REGISTER_CS),
+            "dimming": actual.get(_REGISTER_LD),
+            "brightness": actual.get(_REGISTER_BACKLIGHT)}, deployed
 
 
 class MonitorAgent:
@@ -534,7 +536,7 @@ class MonitorAgent:
         self.stop_event = threading.Event()
         self.thread = None
         self.tracker = HDRTransitionGuard(SETTLE)
-        self.snapshot = {"connected": False, "model": "正在连接", "color": None, "dimming": None}
+        self.snapshot = {"connected": False, "color": None, "dimming": None, "brightness": None}
         self.deployed = False
         self.next_refresh = 0.0
         self.next_connect = 0.0
@@ -551,18 +553,12 @@ class MonitorAgent:
     def _publish(self, hdr):
         snap = self.snapshot
         mode = "hdr" if hdr is True else "sdr" if hdr is False else None
-        if hdr is None:
-            status, kind = "HDR 状态未知", "warn"
-        elif not snap.get("connected"):
-            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | ADB 未连接", "error"
-        elif snap.get("color") is None or snap.get("dimming") is None:
-            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | 寄存器未读", "warn"
-        elif profile_matches(snap, hdr):
-            synced = self.tracker.confirmed is hdr
-            status = ("当前：HDR" if hdr else "当前：SDR") + (" | 已同步" if synced else " | 配置匹配")
-            kind = "ok"
-        else:
-            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | 同步中", "warn"
+        mode_text = "HDR" if hdr is True else "SDR" if hdr is False else "?"
+        dimming = _DIMMING_LABELS.get(snap.get("dimming"), "?")
+        brightness = snap.get("brightness")
+        brightness_text = "?" if brightness is None else str(brightness)
+        status = "%s，分区控光：%s，亮度：%s" % (mode_text, dimming, brightness_text)
+        kind = "warn" if hdr is None or not snap.get("connected") else "ok"
         self.tray.update(status, kind, mode)
 
 
@@ -571,7 +567,7 @@ class MonitorAgent:
             self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
         except Exception as exc:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
-            self.snapshot = {"connected": False, "model": "读取异常", "color": None, "dimming": None}
+            self.snapshot = {"connected": False, "color": None, "dimming": None, "brightness": None}
         completed = time.monotonic()
         if self.snapshot.get("connected"):
             self.connection_failures = 0
@@ -628,7 +624,7 @@ class MonitorAgent:
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
     def _run(self):
-        self.tray.update("HDR 状态读取中", "warn", None)
+        self.tray.update("?，分区控光：?，亮度：?", "warn", None)
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now >= self.next_refresh:
