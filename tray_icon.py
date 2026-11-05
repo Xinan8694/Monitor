@@ -1,11 +1,10 @@
-"""Minimal Windows notification-area icon, implemented with the standard library."""
+"""Small Win32 notification-area icon for the HDR/SDR tray monitor."""
 import ctypes
+import os
+import sys
 import threading
 
-if hasattr(ctypes, "WINFUNCTYPE"):
-    _CALL = ctypes.WINFUNCTYPE
-else:  # allows importing and testing this module off Windows
-    _CALL = ctypes.CFUNCTYPE
+_CALL = ctypes.WINFUNCTYPE if hasattr(ctypes, "WINFUNCTYPE") else ctypes.CFUNCTYPE
 
 DWORD = ctypes.c_uint32
 UINT = ctypes.c_uint32
@@ -28,8 +27,6 @@ NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
-NIF_INFO = 0x00000010
-NIIF_INFO = 0x00000001
 
 MF_STRING = 0x00000000
 MF_SEPARATOR = 0x00000800
@@ -37,14 +34,14 @@ MF_GRAYED = 0x00000001
 TPM_RETURNCMD = 0x00000100
 TPM_RIGHTBUTTON = 0x00000002
 
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+LR_DEFAULTSIZE = 0x0040
 IDI_ERROR = 32513
 IDI_WARNING = 32515
 IDI_INFORMATION = 32516
-
 CMD_STATUS = 1001
-CMD_DETAILS = 1002
-CMD_TOGGLE_AUTOSTART = 1003
-CMD_EXIT = 1004
+CMD_EXIT = 1002
 
 
 class POINT(ctypes.Structure):
@@ -83,15 +80,15 @@ _WNDPROC = _CALL(LRESULT, HANDLE, UINT, WPARAM, LPARAM)
 
 
 class WindowsTray:
-    """Small tray icon with status tooltip and a minimal context menu."""
-    def __init__(self, startup_enabled=True, on_toggle_autostart=None):
-        if __import__("sys").platform != "win32":
+    """A tiny tray icon: S for SDR, H for HDR, with only status and exit in its menu."""
+
+    def __init__(self):
+        if sys.platform != "win32":
             raise OSError("Windows notification area is only available on Windows")
         self._lock = threading.RLock()
-        self._status = "正在启动 HDR OSD"
+        self._status = "Windows HDR 状态读取中"
+        self._mode = None
         self._kind = "warn"
-        self._startup_enabled = startup_enabled
-        self._on_toggle_autostart = on_toggle_autostart
         self._added = False
         self._closed = False
         self._class_name = "MonitorHdrOsmTrayWindow"
@@ -99,7 +96,9 @@ class WindowsTray:
         self._shell32 = ctypes.WinDLL("shell32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._setup_api()
+        self._icons, self._owned_icons = self._load_icons()
         self._hinstance = self._kernel32.GetModuleHandleW(None)
+        self._taskbar_created = 0
         self._wndproc = _WNDPROC(self._window_proc)
         wc = WNDCLASSW()
         wc.style = 0x0008  # CS_DBLCLKS
@@ -115,6 +114,7 @@ class WindowsTray:
         )
         if not self._hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
+        self._taskbar_created = self._user32.RegisterWindowMessageW("TaskbarCreated")
         self._nid = NOTIFYICONDATAW()
         self._nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         self._nid.hWnd = self._hwnd
@@ -132,6 +132,8 @@ class WindowsTray:
         self._kernel32.GetModuleHandleW.restype = P
         self._user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
         self._user32.RegisterClassW.restype = ctypes.c_uint16
+        self._user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
+        self._user32.RegisterWindowMessageW.restype = UINT
         self._user32.CreateWindowExW.argtypes = [DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p,
             DWORD, INT, INT, INT, INT, P, P, P, P]
         self._user32.CreateWindowExW.restype = P
@@ -161,48 +163,52 @@ class WindowsTray:
         self._user32.DestroyWindow.restype = ctypes.c_int
         self._user32.LoadIconW.argtypes = [P, P]
         self._user32.LoadIconW.restype = P
+        self._user32.LoadImageW.argtypes = [P, ctypes.c_wchar_p, UINT, INT, INT, UINT]
+        self._user32.LoadImageW.restype = P
+        self._user32.DestroyIcon.argtypes = [P]
+        self._user32.DestroyIcon.restype = ctypes.c_int
         self._shell32.Shell_NotifyIconW.argtypes = [DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
         self._shell32.Shell_NotifyIconW.restype = ctypes.c_int
 
+    def _load_icons(self):
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+        icons, owned = {}, []
+        for key, filename, fallback in (
+            ("sdr", "sdr.ico", IDI_INFORMATION),
+            ("hdr", "hdr.ico", IDI_WARNING),
+            ("unknown", "unknown.ico", IDI_ERROR),
+        ):
+            path = os.path.join(base, filename)
+            icon = None
+            if os.path.isfile(path):
+                icon = self._user32.LoadImageW(
+                    None, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+                )
+                if icon:
+                    owned.append(icon)
+            if not icon:
+                icon = self._user32.LoadIconW(None, ctypes.c_void_p(fallback))
+            icons[key] = icon
+        return icons, owned
+
+    def _icon_key(self):
+        return self._mode if self._mode in ("sdr", "hdr") else "unknown"
+
     def _apply_icon_and_tip(self):
-        icon_id = {"ok": IDI_INFORMATION, "warn": IDI_WARNING, "error": IDI_ERROR}.get(
-            self._kind, IDI_WARNING
-        )
-        self._nid.hIcon = self._user32.LoadIconW(None, ctypes.c_void_p(icon_id))
+        self._nid.hIcon = self._icons[self._icon_key()]
         self._nid.szTip = self._status[:127]
 
-    @property
-    def startup_enabled(self):
-        with self._lock:
-            return self._startup_enabled
-
-    def set_startup_enabled(self, enabled):
-        with self._lock:
-            self._startup_enabled = bool(enabled)
-
-    def update(self, status, kind="warn"):
+    def update(self, status, kind="warn", mode=None):
         with self._lock:
             if self._closed:
                 return
             status = str(status).replace("\n", " | ")[:127]
-            changed = status != self._status or kind != self._kind
-            self._status, self._kind = status, kind
+            changed = status != self._status or kind != self._kind or mode != self._mode
+            self._status, self._kind, self._mode = status, kind, mode
             if not changed or not self._added:
                 return
             self._apply_icon_and_tip()
             self._nid.uFlags = NIF_ICON | NIF_TIP
-            self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
-            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-
-    def notify(self, title, message, kind="info"):
-        with self._lock:
-            if self._closed or not self._added:
-                return
-            self._nid.szInfoTitle = str(title)[:63]
-            self._nid.szInfo = str(message).replace("\n", " ")[:255]
-            self._nid.uTimeoutOrVersion = 5000
-            self._nid.dwInfoFlags = {"info": NIIF_INFO, "warn": 2, "error": 3}.get(kind, NIIF_INFO)
-            self._nid.uFlags = NIF_INFO
             self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
             self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
 
@@ -212,16 +218,8 @@ class WindowsTray:
             return
         with self._lock:
             status = self._status
-            startup = self._startup_enabled
         self._user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_STATUS, status)
-        self._user32.AppendMenuW(menu, MF_STRING, CMD_DETAILS, "查看当前状态")
         self._user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        self._user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_STATUS + 1,
-                                 "自动跟随 Windows HDR：始终开启")
-        self._user32.AppendMenuW(
-            menu, MF_STRING, CMD_TOGGLE_AUTOSTART,
-            "关闭开机自启" if startup else "开启开机自启",
-        )
         self._user32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "退出并清理")
         point = POINT()
         self._user32.GetCursorPos(ctypes.byref(point))
@@ -230,25 +228,21 @@ class WindowsTray:
             menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self._hwnd, None
         )
         self._user32.DestroyMenu(menu)
-        if command == CMD_DETAILS:
-            self.notify("HDR OSD 状态", status)
-        elif command == CMD_TOGGLE_AUTOSTART:
-            enabled = not startup
-            success = bool(self._on_toggle_autostart and self._on_toggle_autostart())
-            if success:
-                self.set_startup_enabled(enabled)
-            message = ("已开启开机自启" if enabled else "已关闭开机自启") if success else "开机自启设置失败"
-            self.notify("HDR OSD", message, "info" if success else "error")
-        elif command == CMD_EXIT:
+        if command == CMD_EXIT:
             self._user32.PostQuitMessage(0)
 
     def _window_proc(self, hwnd, message, wparam, lparam):
+        if self._taskbar_created and message == self._taskbar_created:
+            if self._added:
+                self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+            self._apply_icon_and_tip()
+            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            self._added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)))
+            return 0
         if message == WM_APP_TRAY:
             event = lparam & 0xFFFF
-            if event in (WM_RBUTTONUP, WM_CONTEXTMENU):
+            if event in (WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK):
                 self._show_menu()
-            elif event == WM_LBUTTONDBLCLK:
-                self.notify("HDR OSD 状态", self._status)
             return 0
         if message == WM_CLOSE:
             self._user32.DestroyWindow(hwnd)
@@ -278,3 +272,6 @@ class WindowsTray:
         if self._hwnd:
             self._user32.DestroyWindow(self._hwnd)
             self._hwnd = None
+        for icon in self._owned_icons:
+            self._user32.DestroyIcon(icon)
+        self._owned_icons.clear()
