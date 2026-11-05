@@ -8,14 +8,14 @@ class FakeTray:
     def __init__(self):
         self.updates = []
 
-    def update(self, status, kind="warn"):
-        self.updates.append((status, kind))
+    def update(self, status, kind="warn", mode=None):
+        self.updates.append((status, kind, mode))
 
 
 class MonitorAgentTests(unittest.TestCase):
     def setUp(self):
         self.tray = FakeTray()
-        self.agent = hdrosd.MonitorAgent(self.tray, startup_enabled=True)
+        self.agent = hdrosd.MonitorAgent(self.tray)
         self.agent.snapshot = {"connected": True, "model": "test", "color": 3, "dimming": 0}
 
     def test_unknown_hdr_never_writes(self):
@@ -47,7 +47,8 @@ class MonitorAgentTests(unittest.TestCase):
             self.agent._sync(False)
         self.assertIs(self.agent.tracker.confirmed, False)
         self.assertTrue(self.tray.updates)
-        self.assertIn("已同步", self.tray.updates[-1][0])
+        self.assertEqual(self.tray.updates[-1][0], "当前：SDR | 已同步")
+        self.assertEqual(self.tray.updates[-1][2], "sdr")
 
 
 if __name__ == "__main__":

@@ -168,11 +168,6 @@ class HDRTransitionGuard:
         self.failures = 0
         self.retry_at = 0.0
 
-    def request_resync(self):
-        self.confirmed = None
-        self.retry_at = 0.0
-        self.failures = 0
-
 
 # ── ADB ────────────────────────────────────────────────────────────
 def adb(*args, timeout=10):
@@ -396,9 +391,7 @@ def apply(cs, ld, deployed, expected_hdr=None):
 
 # ── 托盘常驻、开机自启与轻量重连 ─────────────────────────────────────
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-PREF_KEY = r"Software\Monitor\HDROSD"
 RUN_VALUE = "HDR OSD"
-PREF_VALUE = "AutostartDisabled"
 
 
 def _winreg():
@@ -415,50 +408,16 @@ def _startup_command():
     return '"%s" "%s"' % (executable, os.path.abspath(__file__))
 
 
-def set_autostart(enabled):
-    """Set the current-user startup entry and remember an explicit opt-out."""
+def ensure_autostart():
+    """Keep a current-user Run entry pointing at this script; startup is fixed on."""
     try:
         winreg = _winreg()
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                                winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
-            if enabled:
-                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
-            else:
-                try:
-                    winreg.DeleteValue(key, RUN_VALUE)
-                except FileNotFoundError:
-                    pass
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, PREF_KEY, 0,
                                 winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, PREF_VALUE, 0, winreg.REG_DWORD, 0 if enabled else 1)
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
         return True
     except OSError as exc:
         log("开机自启注册表更新失败：%s" % exc)
-        return False
-
-
-def ensure_autostart():
-    """Register on first run, but respect a user's saved decision to disable it."""
-    try:
-        winreg = _winreg()
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PREF_KEY, 0,
-                                winreg.KEY_QUERY_VALUE) as key:
-                disabled, _ = winreg.QueryValueEx(key, PREF_VALUE)
-        except FileNotFoundError:
-            return set_autostart(True)
-        if disabled:
-            return False
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_QUERY_VALUE) as key:
-            command, _ = winreg.QueryValueEx(key, RUN_VALUE)
-        if command != _startup_command():
-            return set_autostart(True)
-        return True
-    except FileNotFoundError:
-        return set_autostart(True)
-    except OSError as exc:
-        log("读取开机自启状态失败：%s" % exc)
         return False
 
 
@@ -543,8 +502,6 @@ def enable_kill_on_close_job():
     return True
 
 
-_COLOR_NAMES = {0: "自动", 3: "sRGB", 4: "AdobeRGB", 5: "BT.2020", 6: "DCI-P3", 7: "BT.709"}
-_DIMMING_NAMES = {0: "关", 1: "低", 2: "中", 3: "高"}
 _REGISTER_CS = "g_video__vid_gamut_mapping_mode"
 _REGISTER_LD = "g_video__vid_local_dimming"
 
@@ -572,9 +529,8 @@ def collect_monitor_snapshot(deployed):
 
 
 class MonitorAgent:
-    def __init__(self, tray, startup_enabled):
+    def __init__(self, tray):
         self.tray = tray
-        self.startup_enabled = startup_enabled
         self.stop_event = threading.Event()
         self.thread = None
         self.tracker = HDRTransitionGuard(SETTLE)
@@ -592,34 +548,23 @@ class MonitorAgent:
     def stop(self):
         self.stop_event.set()
 
-    def _publish(self, hdr, note=""):
+    def _publish(self, hdr):
         snap = self.snapshot
-        hdr_text = "HDR未知" if hdr is None else "HDR开启" if hdr else "HDR关闭"
-        if not snap.get("connected"):
-            adb_text, kind, sync_text = "ADB未连接", "error", "自动重试中"
-        else:
-            adb_text = "ADB已连接"
-            cs, ld = snap.get("color"), snap.get("dimming")
-            if cs is None or ld is None:
-                sync_text, kind = "寄存器未读", "warn"
-            elif profile_matches(snap, hdr):
-                sync_text = "已同步" if self.tracker.confirmed is hdr else "寄存器匹配"
-                kind = "ok"
-            else:
-                sync_text, kind = "等待同步", "warn"
+        mode = "hdr" if hdr is True else "sdr" if hdr is False else None
         if hdr is None:
-            kind = "warn"
-        color_value, dimming_value = snap.get("color"), snap.get("dimming")
-        color = ("未读" if color_value is None else "%s(%d)" %
-                 (_COLOR_NAMES.get(color_value, "未知"), color_value))
-        dimming = ("未读" if dimming_value is None else "%s(%d)" %
-                   (_DIMMING_NAMES.get(dimming_value, "未知"), dimming_value))
-        startup = "自启开" if self.startup_enabled else "自启关"
-        status = "%s | %s | 色域%s/控光%s | %s | %s" % (
-            hdr_text, adb_text, color, dimming, sync_text, startup)
-        if note:
-            status += " | " + note
-        self.tray.update(status, kind)
+            status, kind = "HDR 状态未知", "warn"
+        elif not snap.get("connected"):
+            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | ADB 未连接", "error"
+        elif snap.get("color") is None or snap.get("dimming") is None:
+            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | 寄存器未读", "warn"
+        elif profile_matches(snap, hdr):
+            synced = self.tracker.confirmed is hdr
+            status = ("当前：HDR" if hdr else "当前：SDR") + (" | 已同步" if synced else " | 配置匹配")
+            kind = "ok"
+        else:
+            status, kind = ("当前：HDR" if hdr else "当前：SDR") + " | 同步中", "warn"
+        self.tray.update(status, kind, mode)
+
 
     def _refresh(self, now):
         try:
@@ -652,10 +597,10 @@ class MonitorAgent:
         now = time.monotonic()
         if before is not hdr:
             self.tracker.observe(before, now)
-            self._publish(before, "状态变化，取消旧配置")
+            self._publish(before)
             return
         if not self.snapshot.get("connected"):
-            self._publish(hdr, "等待显示器连接")
+            self._publish(hdr)
             return
         if profile_matches(self.snapshot, hdr):
             self.tracker.mark_applied(hdr, now)
@@ -666,7 +611,7 @@ class MonitorAgent:
         after = read_hdr()
         if after is not hdr:
             self.tracker.mark_changed_during_write(after, time.monotonic())
-            self._publish(after, "同步期间状态变化，等待稳定")
+            self._publish(after)
             return
         try:
             self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
@@ -679,11 +624,11 @@ class MonitorAgent:
             self._publish(hdr)
         else:
             self.tracker.mark_failed(hdr, completed)
-            self._publish(hdr, "寄存器未确认，退避重试")
+            self._publish(hdr)
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
     def _run(self):
-        self.tray.update("启动中 | 自动跟随 Windows HDR：始终开启", "warn")
+        self.tray.update("HDR 状态读取中", "warn", None)
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now >= self.next_refresh:
@@ -692,7 +637,7 @@ class MonitorAgent:
             sync_due = self.tracker.observe(hdr, time.monotonic())
             if hdr is not None and hdr != self.last_hdr:
                 self.last_hdr = hdr
-                self._publish(hdr, "HDR状态已变化")
+                self._publish(hdr)
             if sync_due:
                 if self.snapshot.get("connected"):
                     self._sync(hdr)
@@ -702,7 +647,7 @@ class MonitorAgent:
                     if self.snapshot.get("connected"):
                         self._sync(hdr)
                     else:
-                        self._publish(hdr, "连接失败，稍后重试")
+                        self._publish(hdr)
             self.stop_event.wait(HDR_POLL_MS / 1000.0)
 
 
@@ -715,26 +660,15 @@ def tray_run():
     if not acquire_single_instance():
         return 0
     enable_kill_on_close_job()
-    startup_enabled = ensure_autostart()
+    ensure_autostart()
     try:
-        tray = WindowsTray(startup_enabled=startup_enabled)
+        tray = WindowsTray()
     except Exception as exc:
         log("创建托盘图标失败：%s: %s" % (type(exc).__name__, exc))
         stop_runtime()
         return 1
 
-    agent = MonitorAgent(tray, startup_enabled)
-
-    def toggle_autostart():
-        enabled = not tray.startup_enabled
-        success = set_autostart(enabled)
-        if success:
-            tray.set_startup_enabled(enabled)
-            agent.startup_enabled = enabled
-            agent._publish(read_hdr())
-        return success
-
-    tray._on_toggle_autostart = toggle_autostart
+    agent = MonitorAgent(tray)
     agent.start()
     try:
         tray.run()
