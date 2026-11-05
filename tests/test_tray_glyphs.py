@@ -44,6 +44,27 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(bytes(pixels[j:j + 4]), bytes((91, 91, 91, 91)))
         self.assertEqual(sum(pixels[3::4]), 91)
 
+    def test_wider_font_is_only_kept_when_it_fits(self):
+        for widened, expected, deleted in ((24, 2, 1), (25, 1, 2), (22, 1, 2)):
+            with self.subTest(widened=widened):
+                tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+                tray._gdi32 = Mock()
+                def metrics(dc, ptr):
+                    ptr._obj.tmAveCharWidth = 7
+                    return 1
+                def extent(dc, glyph, count, ptr):
+                    ptr._obj.cx = next(widths)
+                    ptr._obj.cy = 20
+                    return 1
+                widths = iter((22, widened))
+                tray._gdi32.GetTextMetricsW.side_effect = metrics
+                tray._gdi32.GetTextExtentPoint32W.side_effect = extent
+                tray._gdi32.CreateFontW.return_value = 2
+                tray._gdi32.SelectObject.return_value = 1
+                self.assertEqual(tray._try_wider_font(3, 1, 18, "SDR", 24, 24), expected)
+                tray._gdi32.DeleteObject.assert_called_once_with(deleted)
+                self.assertEqual(tray._gdi32.SelectObject.call_count, 1 if expected == 2 else 2)
+
     def test_empty_ink_is_safe(self):
         pixels = bytearray(24 * 24 * 4)
         tray_icon.normalize_label_pixels(pixels, 24, 24)

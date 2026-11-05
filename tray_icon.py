@@ -370,6 +370,33 @@ class WindowsTray:
         self._dpi = dpi
         return icon_layout_for_metrics(small_width, small_height)
 
+    def _try_wider_font(self, dc, font, size, glyph, width, height):
+        """Try one wider GDI font without raster resampling or clipping."""
+        metrics, original = TEXTMETRICW(), SIZE()
+        if (not self._gdi32.GetTextMetricsW(dc, ctypes.byref(metrics))
+                or not self._gdi32.GetTextExtentPoint32W(dc, glyph, len(glyph),
+                                                        ctypes.byref(original))):
+            return font
+        candidate = self._gdi32.CreateFontW(
+            -size, metrics.tmAveCharWidth + 1, 0, 0, FONT_WEIGHT, 0, 0, 0,
+            DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE,
+        )
+        if not candidate:
+            return font
+        previous = self._gdi32.SelectObject(dc, candidate)
+        if not previous:
+            self._gdi32.DeleteObject(candidate)
+            return font
+        extent = SIZE()
+        measured = self._gdi32.GetTextExtentPoint32W(dc, glyph, len(glyph),
+                                                    ctypes.byref(extent))
+        if measured and original.cx < extent.cx <= width and extent.cy <= height:
+            self._gdi32.DeleteObject(font)
+            return candidate
+        self._gdi32.SelectObject(dc, previous)
+        self._gdi32.DeleteObject(candidate)
+        return font
+
     def _create_text_icon(self, glyph):
         """Render a DPI-scaled white Segoe UI label on a transparent wide icon."""
         width, height = self._icon_width, self._icon_height
@@ -447,6 +474,8 @@ class WindowsTray:
                         break
             if not font:
                 return None
+            if glyph != "?":
+                font = self._try_wider_font(dc, font, size, glyph, width, height)
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
             self._gdi32.SetTextColor(dc, color_ref)
             rect = RECT(0, 0, width, height)
