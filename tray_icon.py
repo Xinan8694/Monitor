@@ -19,6 +19,7 @@ WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_ACTIVATE = 0x0006
 WM_APP_TRAY = 0x8001
+WM_APP_BRIGHTNESS_REFRESH = 0x8002
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
 WM_LBUTTONDBLCLK = 0x0203
@@ -37,9 +38,7 @@ WS_EX_TOOLWINDOW = 0x00000080
 TBM_GETPOS = WM_USER
 TBM_SETPOS = WM_USER + 5
 TBM_SETRANGE = WM_USER + 6
-TB_THUMBPOSITION = 4
 TB_THUMBTRACK = 5
-TB_ENDTRACK = 8
 SW_SHOWNORMAL = 5
 WA_INACTIVE = 0
 
@@ -249,6 +248,8 @@ class WindowsTray:
         self._user32.DispatchMessageW.restype = LRESULT
         self._user32.PostQuitMessage.argtypes = [INT]
         self._user32.PostQuitMessage.restype = None
+        self._user32.PostMessageW.argtypes = [P, UINT, WPARAM, LPARAM]
+        self._user32.PostMessageW.restype = ctypes.c_int
         self._user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
         self._user32.GetCursorPos.restype = ctypes.c_int
         self._user32.SetForegroundWindow.argtypes = [P]
@@ -465,8 +466,10 @@ class WindowsTray:
                 self._nid.uFlags = NIF_ICON | NIF_TIP
                 self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
                 self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-            if brightness_changed:
-                self._sync_brightness_controls()
+            if brightness_changed and self._brightness_hwnd:
+                self._user32.PostMessageW(
+                    self._brightness_hwnd, WM_APP_BRIGHTNESS_REFRESH, 0, 0
+                )
 
     def _window_proc(self, hwnd, message, wparam, lparam):
         if (hwnd == self._hwnd and self._taskbar_created
@@ -483,6 +486,9 @@ class WindowsTray:
                 self._show_brightness()
             return 0
         if hwnd == self._brightness_hwnd:
+            if message == WM_APP_BRIGHTNESS_REFRESH:
+                self._sync_brightness_controls()
+                return 0
             if message == WM_HSCROLL and lparam == self._brightness_slider:
                 self._on_brightness_scroll(wparam & 0xFFFF)
                 return 0
