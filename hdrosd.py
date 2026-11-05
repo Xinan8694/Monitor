@@ -649,8 +649,17 @@ class MonitorAgent:
         with self._brightness_condition:
             self._pending_brightness_steps += delta
             self._brightness_due = time.monotonic()
+            self._show_brightness_hud(None, "pending")
             self._brightness_condition.notify()
         return True
+
+    def _show_brightness_hud(self, value, state):
+        try:
+            show = getattr(self.tray, "show_brightness", None)
+            if show:
+                show(value, state)
+        except Exception as exc:
+            log("亮度提示显示失败：%s" % exc)
 
     def _apply_pending_brightness(self, now):
         with self._brightness_lock:
@@ -672,6 +681,11 @@ class MonitorAgent:
         log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))
         if not ok:
             log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
+        # Do not let an older completed write replace a newer "pending" HUD.
+        with self._brightness_lock:
+            if not self._pending_brightness_steps:
+                self._show_brightness_hud(actual if ok else None,
+                                          "confirmed" if ok else "failed")
         self._publish(read_hdr())
 
     def _brightness_worker(self):

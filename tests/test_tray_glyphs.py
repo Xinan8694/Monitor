@@ -75,6 +75,23 @@ class TrayGlyphTests(unittest.TestCase):
         tray_icon.normalize_label_pixels(pixels, 24, 24)
         self.assertFalse(any(pixels))
 
+    def test_hud_updates_are_posted_to_ui_thread_and_validate_values(self):
+        tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+        tray._lock = threading.RLock()
+        tray._closed = False
+        tray._hwnd = 123
+        tray._user32 = Mock()
+        tray.show_brightness(None, "pending")
+        tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 0, 0)
+        tray.show_brightness(55, "confirmed")
+        tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 1, 55)
+        tray.show_brightness(101, "confirmed")
+        tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 2, 0)
+        tray._closed = True
+        tray._user32.PostMessageW.reset_mock()
+        tray.show_brightness(55, "confirmed")
+        tray._user32.PostMessageW.assert_not_called()
+
     def test_global_hotkeys_are_alt_arrows_with_five_point_steps(self):
         self.assertEqual(tray_icon.MOD_ALT, 0x0001)
         self.assertEqual((tray_icon.VK_UP, tray_icon.VK_DOWN), (0x26, 0x28))

@@ -8,6 +8,10 @@ import hdrosd
 class FakeTray:
     def __init__(self):
         self.updates = []
+        self.hud_updates = []
+
+    def show_brightness(self, value=None, state="pending"):
+        self.hud_updates.append((value, state))
 
     def update(self, status, kind="warn", mode=None):
         self.updates.append((status, kind, mode))
@@ -71,6 +75,29 @@ class MonitorAgentTests(unittest.TestCase):
             self.agent._apply_pending_brightness(due + 0.01)
         step.assert_called_once_with(5, False, True, 42)
         self.assertEqual(self.agent.snapshot["brightness"], 47)
+
+    def test_hud_shows_pending_then_confirmed_or_failed(self):
+        self.agent.request_brightness_step(5)
+        self.assertEqual(self.tray.hud_updates[-1], (None, "pending"))
+        with patch("hdrosd.step_backlight", return_value=(True, True, 47)), \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertEqual(self.tray.hud_updates[-1], (47, "confirmed"))
+        self.agent.request_brightness_step(5)
+        with patch("hdrosd.step_backlight", return_value=(False, True, 47)), \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertEqual(self.tray.hud_updates[-1], (None, "failed"))
+
+    def test_older_completion_does_not_replace_new_pending_hud(self):
+        self.agent.request_brightness_step(5)
+        def write(delta, deployed, known_connected, current):
+            self.agent.request_brightness_step(5)
+            return True, True, 47
+        with patch("hdrosd.step_backlight", side_effect=write), \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertEqual(self.tray.hud_updates[-1], (None, "pending"))
 
     def test_hotkey_worker_wakes_without_waiting_for_monitor_poll(self):
         applied = threading.Event()

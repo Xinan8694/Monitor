@@ -22,6 +22,12 @@ WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
 WM_LBUTTONDBLCLK = 0x0203
 WM_HOTKEY = 0x0312
+WM_PAINT = 0x000F
+WM_TIMER = 0x0113
+WM_NCHITTEST = 0x0084
+WM_APP_BRIGHTNESS = 0x8002
+HUD_TIMER = 21
+HUD_TIMEOUT_MS = 1800
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
@@ -77,6 +83,12 @@ class TEXTMETRICW(ctypes.Structure):
 
 class RECT(ctypes.Structure):
     _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
+
+
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [("hdc", HANDLE), ("fErase", INT), ("rcPaint", RECT),
+                ("fRestore", INT), ("fIncUpdate", INT),
+                ("rgbReserved", ctypes.c_ubyte * 32)]
 
 
 class MSG(ctypes.Structure):
@@ -209,6 +221,10 @@ class WindowsTray:
         self._mode = None
         self._brightness_step_callback = None
         self._hotkeys = {}
+        self._hud_hwnd = None
+        self._hud_value = None
+        self._hud_state = "pending"
+        self._hud_wndproc = _WNDPROC(self._hud_window_proc)
         self._added = False
         self._closed = False
         self._class_name = "MonitorHdrOsmTrayWindow"
@@ -249,6 +265,12 @@ class WindowsTray:
         if not self._hwnd:
             self._destroy_icons()
             raise ctypes.WinError(ctypes.get_last_error())
+        self._hud_class = self._class_name + "BrightnessHUD"
+        hud_class = WNDCLASSW()
+        hud_class.lpfnWndProc = ctypes.cast(self._hud_wndproc, HANDLE)
+        hud_class.hInstance = self._hinstance
+        hud_class.lpszClassName = self._hud_class
+        self._hud_class_registered = bool(self._user32.RegisterClassW(ctypes.byref(hud_class)))
         self._taskbar_created = self._user32.RegisterWindowMessageW("TaskbarCreated")
         self._nid = NOTIFYICONDATAW()
         self._nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
@@ -319,6 +341,30 @@ class WindowsTray:
         self._user32.DestroyWindow.restype = ctypes.c_int
         self._user32.DestroyIcon.argtypes = [P]
         self._user32.DestroyIcon.restype = ctypes.c_int
+        self._user32.PostMessageW.argtypes = [P, UINT, WPARAM, LPARAM]
+        self._user32.PostMessageW.restype = ctypes.c_int
+        self._user32.SetTimer.argtypes = [P, ctypes.c_size_t, UINT, P]
+        self._user32.SetTimer.restype = ctypes.c_size_t
+        self._user32.KillTimer.argtypes = [P, ctypes.c_size_t]
+        self._user32.KillTimer.restype = ctypes.c_int
+        self._user32.ShowWindow.argtypes = [P, INT]
+        self._user32.ShowWindow.restype = ctypes.c_int
+        self._user32.SetWindowPos.argtypes = [P, P, INT, INT, INT, INT, UINT]
+        self._user32.SetWindowPos.restype = ctypes.c_int
+        self._user32.InvalidateRect.argtypes = [P, ctypes.POINTER(RECT), INT]
+        self._user32.InvalidateRect.restype = ctypes.c_int
+        self._user32.BeginPaint.argtypes = [P, ctypes.POINTER(PAINTSTRUCT)]
+        self._user32.BeginPaint.restype = P
+        self._user32.EndPaint.argtypes = [P, ctypes.POINTER(PAINTSTRUCT)]
+        self._user32.EndPaint.restype = ctypes.c_int
+        self._user32.GetClientRect.argtypes = [P, ctypes.POINTER(RECT)]
+        self._user32.GetClientRect.restype = ctypes.c_int
+        self._user32.FillRect.argtypes = [P, ctypes.POINTER(RECT), P]
+        self._user32.FillRect.restype = INT
+        self._user32.SystemParametersInfoW.argtypes = [UINT, UINT, P, UINT]
+        self._user32.SystemParametersInfoW.restype = ctypes.c_int
+        self._gdi32.CreateSolidBrush.argtypes = [DWORD]
+        self._gdi32.CreateSolidBrush.restype = P
         self._user32.DrawTextW.argtypes = [P, ctypes.c_wchar_p, INT,
                                            ctypes.POINTER(RECT), UINT]
         self._user32.DrawTextW.restype = INT
@@ -549,6 +595,88 @@ class WindowsTray:
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback
 
+    def show_brightness(self, value=None, state="pending"):
+        """Queue a HUD update on the window thread, without waiting for device I/O."""
+        code = {"pending": 0, "confirmed": 1, "failed": 2}.get(state, 2)
+        if code == 1 and (isinstance(value, bool) or not isinstance(value, int)
+                          or not 1 <= value <= 100):
+            code = 2
+        with self._lock:
+            if not self._closed and self._hwnd:
+                self._user32.PostMessageW(self._hwnd, WM_APP_BRIGHTNESS, code,
+                                          value if code == 1 else 0)
+
+    def _show_brightness_hud(self, code, value):
+        if not self._hud_class_registered:
+            return
+        if not self._hud_hwnd:
+            # Tool window, topmost, click-through and no activation.
+            self._hud_hwnd = self._user32.CreateWindowExW(
+                0x080000A8, self._hud_class, "", 0x80000000,
+                0, 0, 0, 0, None, None, self._hinstance, None,
+            )
+        if not self._hud_hwnd:
+            return
+        self._hud_state = ("pending", "confirmed", "failed")[code] if code in (0, 1, 2) else "failed"
+        self._hud_value = value if self._hud_state == "confirmed" and 1 <= value <= 100 else None
+        scale = self._dpi / 96.0
+        w, h = round(280 * scale), round(82 * scale)
+        area = RECT()
+        if not self._user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0):
+            area = RECT(0, 0, self._user32.GetSystemMetrics(0), self._user32.GetSystemMetrics(1))
+        x = area.left + (area.right - area.left - w) // 2
+        y = area.bottom - h - round(65 * scale)
+        self._user32.SetWindowPos(self._hud_hwnd, ctypes.c_void_p(-1), x, y, w, h,
+                                  0x0010 | 0x0040)  # NOACTIVATE | SHOWWINDOW
+        self._user32.InvalidateRect(self._hud_hwnd, None, True)
+        self._user32.SetTimer(self._hwnd, HUD_TIMER, HUD_TIMEOUT_MS, None)
+
+    def _hud_window_proc(self, hwnd, message, wparam, lparam):
+        if message == WM_NCHITTEST:
+            return -1  # HTTRANSPARENT
+        if message == WM_PAINT:
+            ps = PAINTSTRUCT()
+            dc = self._user32.BeginPaint(hwnd, ctypes.byref(ps))
+            if dc:
+                try:
+                    self._paint_brightness_hud(hwnd, dc)
+                finally:
+                    self._user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
+        return self._user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _paint_brightness_hud(self, hwnd, dc):
+        rect = RECT()
+        self._user32.GetClientRect(hwnd, ctypes.byref(rect))
+        scale = self._dpi / 96.0
+        def fill(r, color):
+            brush = self._gdi32.CreateSolidBrush(color)
+            if brush:
+                self._user32.FillRect(dc, ctypes.byref(r), brush)
+                self._gdi32.DeleteObject(brush)
+        fill(rect, 0x00221F1D)
+        margin = round(20 * scale)
+        text_rect = RECT(margin, round(12 * scale), rect.right - margin, round(42 * scale))
+        label = ("亮度   %d%%" % self._hud_value if self._hud_value is not None
+                 else "亮度   调整中…" if self._hud_state == "pending" else "亮度   未确认")
+        font = self._gdi32.CreateFontW(-round(17 * scale), 0, 0, 0, 400, 0, 0, 0,
+                                       DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE)
+        old = self._gdi32.SelectObject(dc, font) if font else None
+        self._gdi32.SetBkMode(dc, 1)
+        self._gdi32.SetTextColor(dc, ICON_TEXT_COLOR)
+        self._user32.DrawTextW(dc, label, len(label), ctypes.byref(text_rect), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX)
+        if old:
+            self._gdi32.SelectObject(dc, old)
+        if font:
+            self._gdi32.DeleteObject(font)
+        bar_top = round(54 * scale)
+        bar_bottom = bar_top + max(3, round(5 * scale))
+        bar_right = rect.right - margin
+        fill(RECT(margin, bar_top, bar_right, bar_bottom), 0x00645E59)
+        if self._hud_value is not None:
+            end = margin + round((bar_right - margin) * self._hud_value / 100)
+            fill(RECT(margin, bar_top, end, bar_bottom), 0x00FFFFFF)
+
     def _show_menu(self):
         menu = self._user32.CreatePopupMenu()
         if not menu:
@@ -577,6 +705,14 @@ class WindowsTray:
             if event in (WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK):
                 self._show_menu()
             return 0
+        if hwnd == self._hwnd and message == WM_APP_BRIGHTNESS:
+            self._show_brightness_hud(int(wparam), int(lparam))
+            return 0
+        if hwnd == self._hwnd and message == WM_TIMER and wparam == HUD_TIMER:
+            self._user32.KillTimer(hwnd, HUD_TIMER)
+            if self._hud_hwnd:
+                self._user32.ShowWindow(self._hud_hwnd, 0)
+            return 0
         if hwnd == self._hwnd and message == WM_HOTKEY:
             delta = self._hotkeys.get(int(wparam))
             if delta and self._brightness_step_callback:
@@ -586,6 +722,10 @@ class WindowsTray:
             self._user32.DestroyWindow(hwnd)
             return 0
         if hwnd == self._hwnd and message == WM_DESTROY:
+            self._user32.KillTimer(hwnd, HUD_TIMER)
+            if self._hud_hwnd:
+                self._user32.DestroyWindow(self._hud_hwnd)
+                self._hud_hwnd = None
             if self._added:
                 self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
                 self._added = False
