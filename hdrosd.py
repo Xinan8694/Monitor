@@ -104,9 +104,9 @@ def read_hdr():
         c = COLOR()
         c.header.type, c.header.size = 9, ctypes.sizeof(COLOR)
         c.header.adapter, c.header.id = p.adapter, p.id
-        # DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO flags: bit 1 means supported,
-        # bit 2 means currently enabled. We need the latter to follow the HDR toggle.
-        hdr = bool(c.value & 4) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
+        # Advanced color flags: 0x1 = supported, 0x2 = currently enabled.
+        # Use the enabled bit so this follows the Windows HDR toggle, not mere capability.
+        hdr = bool(c.value & 0x2) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
         found.append((path, hdr))
     if len(found) == 1:
         return found[0][1]
@@ -271,7 +271,7 @@ def panel_run():
     dimming = {0: "关", 1: "低", 2: "中", 3: "高"}
     root = tk.Tk()
     root.title("HDR OSD 状态面板")
-    root.geometry("470x330")
+    root.geometry("540x440")
     root.resizable(False, False)
 
     win_var = tk.StringVar(value="读取中…")
