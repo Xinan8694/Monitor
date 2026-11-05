@@ -21,6 +21,11 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 20, 20))
         self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (32, 32, 27, 27))
 
+    def test_hdr_can_try_an_extra_width_step_for_larger_text(self):
+        self.assertEqual(tray_icon.font_width_reductions("HDR"), (1, 2))
+        self.assertEqual(tray_icon.font_width_reductions("SDR"), (1,))
+        self.assertEqual(tray_icon.font_width_reductions("?"), (1,))
+
     def test_centers_ink_without_resampling(self):
         width = height = 24
         pixels = bytearray(width * height * 4)

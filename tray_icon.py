@@ -136,6 +136,11 @@ def glyph_for_mode(mode):
     return {"sdr": "SDR", "hdr": "HDR"}.get(mode, "?")
 
 
+def font_width_reductions(glyph):
+    """Allow HDR one additional width step to better match SDR's cap height."""
+    return (1, 2) if glyph == "HDR" else (1,)
+
+
 def icon_layout_for_metrics(small_width, small_height):
     """Match Explorer's DPI-scaled small-icon canvas and fit the full mode label."""
     width = max(16, int(small_width))
@@ -425,7 +430,8 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
-            # Prefer natural width, then try one pixel less average width.
+            # Prefer natural width. HDR may try one extra width reduction
+            # to fit a larger cap height in the same square icon.
             # Measure each candidate to avoid clipping at the icon edges.
             for size in range(font_size, 5, -1):
                 candidate = self._gdi32.CreateFontW(
@@ -450,7 +456,7 @@ class WindowsTray:
                 if not measured:
                     return None
                 if can_condense:
-                    for reduction in (1,):
+                    for reduction in font_width_reductions(glyph):
                         if metrics.tmAveCharWidth <= reduction:
                             break
                         candidate = self._gdi32.CreateFontW(
