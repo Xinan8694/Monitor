@@ -74,6 +74,31 @@ class COLOR(ctypes.Structure):
     _fields_ = [("header", HEADER), ("value", U32), ("encoding", U32), ("bits", U32)]
 
 
+class COLOR2(ctypes.Structure):  # GET_ADVANCED_COLOR_INFO_2，36 字节
+    _fields_ = [("header", HEADER), ("value", U32), ("encoding", U32),
+                ("bits", U32), ("mode", U32)]
+
+
+# Advanced Color 有三种状态：SDR=0 / WCG=1（SDR 屏开了 ACM）/ HDR=2。
+_AC_INFO2_TYPE = 15     # DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2（Win11 24H2+）
+_AC_MODE_HDR = 2
+_AC_ENABLED = 0x2       # type 9 标志位：advancedColorEnabled
+_AC_WCG = 0x4           # type 9 标志位：wideColorEnforced（ACM/WCG 时置位）
+
+
+def decode_hdr(mode, flags):
+    """把 Advanced Color 读数映射为 HDR 开关状态；读不到返回 None。
+
+    ACM 开启时 type 9 的 enabled 位同样置位（flags=0x7），单看它会把它当成 HDR；
+    因此新 API 的 activeColorMode 优先，老系统用 enabled 且未强制广色域来判定 HDR。
+    """
+    if mode is not None:
+        return mode == _AC_MODE_HDR
+    if flags is None:
+        return None
+    return bool(flags & _AC_ENABLED) and not bool(flags & _AC_WCG)
+
+
 class TARGET(ctypes.Structure):
     _fields_ = [("header", HEADER), ("flags", U32), ("tech", U32),
                 ("mfg", ctypes.c_uint16), ("product", ctypes.c_uint16),
@@ -110,13 +135,15 @@ def _read_hdr_windows():
         t.header.type, t.header.size = 2, ctypes.sizeof(TARGET)
         t.header.adapter, t.header.id = p.adapter, p.id
         path = t.path.upper() if u.DisplayConfigGetDeviceInfo(ctypes.byref(t)) == 0 else ""
+        c2 = COLOR2()
+        c2.header.type, c2.header.size = _AC_INFO2_TYPE, ctypes.sizeof(COLOR2)
+        c2.header.adapter, c2.header.id = p.adapter, p.id
+        mode = c2.mode if u.DisplayConfigGetDeviceInfo(ctypes.byref(c2)) == 0 else None
         c = COLOR()
         c.header.type, c.header.size = 9, ctypes.sizeof(COLOR)
         c.header.adapter, c.header.id = p.adapter, p.id
-        # Advanced color flags: 0x1 = supported, 0x2 = currently enabled.
-        # Use the enabled bit so this follows the Windows HDR toggle, not mere capability.
-        hdr = bool(c.value & 0x2) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
-        found.append((path, hdr))
+        flags = c.value if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
+        found.append((path, decode_hdr(mode, flags)))
     if len(found) == 1:
         return found[0][1]
     hits = [h for path, h in found if MONITOR_MATCH in path]
