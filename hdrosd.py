@@ -6,26 +6,32 @@ HDR 开关 -> 显示器色域 / 分区控光（Redmi G Pro 32U）
     HDR 关：色域 sRGB，分区控光 关
     HDR 开：色域 自动，分区控光 高
 
-只用标准库。改下面这几个常量就是全部配置。双击 启动.vbs 常驻，
-或 `python hdrosd.py --once` 先写一次验证。
+使用标准库 Tkinter 显示小面板。面板实时显示 Windows HDR、ADB 连接和 MTK 寄存器回读值；
+勾选自动跟随后会在 HDR 切换时同步。双击 启动.vbs 打开面板，
+或 `python hdrosd.py --once` 在命令行执行一次同步。
 """
 
 import ctypes
 import os
+import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 # ── 配置 ──────────────────────────────────────────────────────────
-MONITOR_IP = ""        # 显示器 IP；留空则启动时扫一次局域网（--discover 可单独扫）
+MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
 ADB = "adb"            # adb.exe 路径，或放进 PATH
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
 SETTLE = 1.5           # HDR 切换后等显示器握手再写（秒）
-POLL = 1.0             # 检测间隔（秒）
+
+_ADB_GUARD = threading.RLock()
+_ADB_PROCESSES = set()
+_SHUTTING_DOWN = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.join(HERE, "MtkDirectTool.jar")          # 5KB，直写 MTK 寄存器
@@ -51,9 +57,6 @@ def log(msg):
 
 # ── Windows HDR 状态 ───────────────────────────────────────────────
 U32, I32 = ctypes.c_uint32, ctypes.c_int32
-P = ctypes.c_void_p
-
-
 class LUID(ctypes.Structure):
     _fields_ = [("low", U32), ("high", I32)]
 
@@ -105,9 +108,9 @@ def read_hdr():
         c = COLOR()
         c.header.type, c.header.size = 9, ctypes.sizeof(COLOR)
         c.header.adapter, c.header.id = p.adapter, p.id
-        # DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO flags: bit 1 means supported,
-        # bit 2 means currently enabled. We need the latter to follow the HDR toggle.
-        hdr = bool(c.value & 4) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
+        # Advanced color flags: 0x1 = supported, 0x2 = currently enabled.
+        # Use the enabled bit so this follows the Windows HDR toggle, not mere capability.
+        hdr = bool(c.value & 0x2) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
         found.append((path, hdr))
     if len(found) == 1:
         return found[0][1]
@@ -118,15 +121,61 @@ def read_hdr():
 # ── ADB ────────────────────────────────────────────────────────────
 def adb(*args, timeout=10):
     env = os.environ.copy()
-    env["ANDROID_ADB_SERVER_PORT"] = "5038"   # 独立 server，不和其它 adb 工具抢
-    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
+    env["ANDROID_ADB_SERVER_PORT"] = "5038"   # 独立 server，退出时只清理本程序的 server
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
               env=env, text=True, errors="replace")
     if sys.platform == "win32":
         kw["creationflags"] = 0x08000000      # 不弹黑框
     try:
-        return subprocess.run([ADB] + list(args), **kw).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
+        with _ADB_GUARD:
+            if _SHUTTING_DOWN:
+                return "ERR 应用正在退出"
+            process = subprocess.Popen([ADB] + list(args), **kw)
+            _ADB_PROCESSES.add(process)
+        try:
+            output, _ = process.communicate(timeout=timeout)
+            return (output or "").strip()
+        except subprocess.TimeoutExpired:
+            process.kill()
+            output, _ = process.communicate()
+            return "ERR adb 命令超时：" + (output or "").strip()
+        finally:
+            with _ADB_GUARD:
+                _ADB_PROCESSES.discard(process)
+    except OSError as e:
         return "ERR " + str(e)
+
+
+def stop_runtime():
+    """Stop child adb clients and only this app's isolated ADB server (port 5038)."""
+    global _SHUTTING_DOWN
+    with _ADB_GUARD:
+        _SHUTTING_DOWN = True
+        processes = list(_ADB_PROCESSES)
+    for process in processes:
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except OSError:
+            pass
+    for process in processes:
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    env = os.environ.copy()
+    env["ANDROID_ADB_SERVER_PORT"] = "5038"
+    options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+               "env": env, "timeout": 3}
+    if sys.platform == "win32":
+        options["creationflags"] = 0x08000000
+    try:
+        subprocess.run([ADB, "kill-server"], **options)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def serial():
@@ -181,11 +230,27 @@ def connect():
     return adb("-s", serial(), "get-state") == "device"
 
 
-def jni(key, value):
-    args = "".join(IFS + a for a in ("MtkDirectTool", "set", key, str(value), "3"))
+def jni_command(*args):
+    encoded = "".join(IFS + str(arg) for arg in ("MtkDirectTool",) + args)
     return ('service call TvService 3 s16 "sh -c eval' + IFS + "CLASSPATH=" + REMOTE_JAR
             + IFS + "/system/bin/app_process" + IFS + "/data/data/mitv.service/cache"
-            + args + '"')
+            + encoded + '"')
+
+
+def jni(key, value):
+    return jni_command("set", key, value, 3)
+
+
+def read_mtk_value(key):
+    """Read an actual MTK register value from the helper's logcat result."""
+    shell("logcat -c")
+    shell(jni_command("get", key))
+    time.sleep(0.8)
+    output = shell("logcat -d -s MtkDirectTool:D")
+    match = re.search(r"RESULT: GET\s+" + re.escape(key) + r"\s*=\s*(-?\d+)", output)
+    if not match:
+        return None
+    return int(match.group(1))
 
 
 def deploy_jar():
@@ -199,185 +264,268 @@ def deploy_jar():
 
 
 def apply(cs, ld, deployed):
-    """只写色域和控光，别的一个不碰。"""
+    """写入目标设置，并以 MTK 寄存器回读结果确认是否真的生效。"""
     if not connect():
         log("显示器 ADB 连不上")
         return False, deployed
-    cmds = []
-    if os.path.isfile(JAR):
-        if not deployed:
-            deployed = deploy_jar()
-        if deployed:
-            cmds += [jni("g_video__vid_gamut_mapping_mode", cs),
-                     jni("g_video__vid_local_dimming", ld)]
+    if not os.path.isfile(JAR):
+        log("缺少 MtkDirectTool.jar，不能确认或控制实际 OSD 寄存器")
+        return False, False
+    if not deployed:
+        deployed = deploy_jar()
+    if not deployed:
+        log("MtkDirectTool.jar 部署失败")
+        return False, False
+
+    cmds = [jni("g_video__vid_gamut_mapping_mode", cs),
+            jni("g_video__vid_local_dimming", ld)]
     cmds += ["settings put global %s %d" % (k, cs) for k in KEYS_CS]
     cmds += ["settings put global %s %d" % (k, ld) for k in KEYS_LD]
     cmds.append(BROADCAST)
     for cmd in cmds:
-        if shell(cmd).startswith("ERR "):
-            log("写入失败：%s" % cmd[:60])
+        result = shell(cmd)
+        if result.startswith("ERR "):
+            log("写入失败：%s" % result[:120])
             return False, False
-    # 回读确认，写账不动物件的情况能发现
-    ok = (shell("settings get global " + KEYS_CS[0]) == str(cs)
-          and shell("settings get global " + KEYS_LD[0]) == str(ld))
-    log("HDR %s -> 色域 %d / 控光 %d：%s" % ("开" if (cs, ld) == HDR else "关", cs, ld,
-                                            "成功" if ok else "回读不一致"))
-    return ok, deployed if ok else False
+
+    time.sleep(0.4)
+    settings_ok = (shell("settings get global " + KEYS_CS[0]) == str(cs)
+                   and shell("settings get global " + KEYS_LD[0]) == str(ld))
+    actual_cs = read_mtk_value("g_video__vid_gamut_mapping_mode")
+    actual_ld = read_mtk_value("g_video__vid_local_dimming")
+    registers_ok = actual_cs == cs and actual_ld == ld
+    if not settings_ok:
+        log("Android settings 回读不一致")
+    if actual_cs is None or actual_ld is None:
+        log("未能从 MTK 寄存器回读实际值；不报告同步成功")
+    elif not registers_ok:
+        log("寄存器未到目标值：色域=%s（目标 %d），控光=%s（目标 %d）" %
+            (actual_cs, cs, actual_ld, ld))
+    else:
+        log("MTK 寄存器确认：色域=%d，控光=%d" % (actual_cs, actual_ld))
+    ok = settings_ok and registers_ok
+    log("HDR %s -> 色域 %d / 控光 %d：%s" %
+        ("开" if (cs, ld) == HDR else "关", cs, ld, "成功" if ok else "未生效/未确认"))
+    return ok, deployed
 
 
-# ── 常驻（托盘，只有 3 个菜单项） ──────────────────────────────────
-class WNDCLASS(ctypes.Structure):
-    _fields_ = [("style", U32), ("wndproc", P), ("a", I32), ("b", I32), ("inst", P),
-                ("icon", P), ("cursor", P), ("bg", P), ("menu", ctypes.c_wchar_p),
-                ("cls", ctypes.c_wchar_p)]
+# ── 可见状态面板 ───────────────────────────────────────────────────
+def panel_run():
+    if sys.platform != "win32":
+        print("状态面板需要 Windows")
+        return 1
+    import tkinter as tk
+    from tkinter import ttk
 
+    colors = {0: "自动", 3: "sRGB", 4: "AdobeRGB", 5: "BT.2020", 6: "DCI-P3", 7: "BT.709"}
+    dimming = {0: "关", 1: "低", 2: "中", 3: "高"}
+    root = tk.Tk()
+    root.title("HDR OSD 状态面板")
+    root.geometry("540x440")
+    root.resizable(False, False)
 
-class NID(ctypes.Structure):
-    _fields_ = [("size", U32), ("hwnd", P), ("id", U32), ("flags", U32), ("msg", U32),
-                ("icon", P), ("tip", ctypes.c_wchar * 128), ("state", U32), ("mask", U32),
-                ("info", ctypes.c_wchar * 256), ("timeout", U32),
-                ("title", ctypes.c_wchar * 64), ("info_flags", U32),
-                ("guid", ctypes.c_ubyte * 16), ("balloon", P)]
+    win_var = tk.StringVar(value="读取中…")
+    adb_var = tk.StringVar(value="读取中…")
+    color_var = tk.StringVar(value="尚未读取")
+    dimming_var = tk.StringVar(value="尚未读取")
+    target_var = tk.StringVar(value="等待 HDR 状态")
+    verify_var = tk.StringVar(value="等待寄存器回读")
+    action_var = tk.StringVar(value="启动中")
+    auto_var = tk.BooleanVar(value=True)
+    busy = {"value": False}
+    closing = {"value": False}
+    runtime = {"deployed": False, "last_hdr": None}
 
+    outer = ttk.Frame(root, padding=16)
+    outer.pack(fill="both", expand=True)
+    ttk.Label(outer, text="HDR OSD 联动", font=("Segoe UI", 16, "bold")).pack(anchor="w")
+    ttk.Label(outer, text="Windows HDR 状态与显示器 MTK 寄存器实读值", foreground="#555").pack(anchor="w", pady=(0, 10))
 
-class MSG(ctypes.Structure):
-    _fields_ = [("hwnd", P), ("msg", U32), ("w", ctypes.c_size_t),
-                ("l", ctypes.c_ssize_t), ("time", U32), ("x", I32), ("y", I32)]
+    details = ttk.LabelFrame(outer, text="当前状态", padding=(12, 8))
+    details.pack(fill="x")
+    for label, variable in (("Windows HDR", win_var), ("显示器 ADB", adb_var),
+                            ("色域寄存器", color_var), ("分区控光寄存器", dimming_var),
+                            ("目标配置", target_var), ("核验", verify_var)):
+        row = ttk.Frame(details)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=label, width=16).pack(side="left")
+        ttk.Label(row, textvariable=variable, font=("Segoe UI", 10, "bold")).pack(side="left", fill="x", expand=True)
 
+    ttk.Checkbutton(outer, text="Windows HDR 切换时自动同步", variable=auto_var,
+                    command=lambda: runtime.update(last_hdr=None)).pack(anchor="w", pady=(9, 4))
+    buttons = ttk.Frame(outer)
+    buttons.pack(fill="x")
+    refresh_btn = ttk.Button(buttons, text="读取实际状态")
+    refresh_btn.pack(side="left", padx=(0, 6))
+    sync_btn = ttk.Button(buttons, text="立即同步")
+    sync_btn.pack(side="left", padx=(0, 6))
+    exit_btn = ttk.Button(buttons, text="退出并清理")
+    exit_btn.pack(side="left")
+    ttk.Label(outer, textvariable=action_var, foreground="#555", wraplength=430).pack(anchor="w", pady=(8, 0))
+    ttk.Label(outer, text="核验读取 MTK 寄存器；Android settings 写入成功不等于 OSD 已生效。",
+              foreground="#666", wraplength=430).pack(anchor="w", pady=(4, 0))
 
-class POINT(ctypes.Structure):
-    _fields_ = [("x", I32), ("y", I32)]
+    def show_snapshot(snapshot):
+        hdr = snapshot.get("hdr")
+        win_var.set("开启" if hdr is True else "关闭" if hdr is False else "无法读取")
+        adb_var.set(snapshot.get("adb", "未知"))
+        actual_cs = snapshot.get("color")
+        actual_ld = snapshot.get("dimming")
+        color_var.set("无法读取" if actual_cs is None else "%s (%d)" % (colors.get(actual_cs, "未知"), actual_cs))
+        dimming_var.set("无法读取" if actual_ld is None else "%s (%d)" % (dimming.get(actual_ld, "未知"), actual_ld))
+        if hdr is None:
+            target_var.set("Windows HDR 状态不可用")
+            verify_var.set("无法核验目标")
+        else:
+            desired_cs, desired_ld = HDR if hdr else SDR
+            target_var.set("%s / 分区控光 %s" % (colors[desired_cs], dimming[desired_ld]))
+            if actual_cs is None or actual_ld is None:
+                verify_var.set("读不到 MTK 寄存器，未确认生效")
+            elif (actual_cs, actual_ld) == (desired_cs, desired_ld):
+                verify_var.set("寄存器与目标一致")
+            else:
+                verify_var.set("不一致：当前 (%s, %s)，目标 (%s, %s)" %
+                               (actual_cs, actual_ld, desired_cs, desired_ld))
+        action_var.set(snapshot.get("message", "已刷新"))
 
+    def collect_snapshot(hdr):
+        if not connect():
+            return {"hdr": hdr, "adb": "未连接（检查 IP / ADB 授权）", "color": None,
+                    "dimming": None, "message": "无法连接显示器"}
+        deployed = runtime["deployed"]
+        if not deployed:
+            deployed = deploy_jar()
+            runtime["deployed"] = deployed
+        if not deployed:
+            return {"hdr": hdr, "adb": "已连接", "color": None, "dimming": None,
+                    "message": "ADB 已连接，但 MtkDirectTool.jar 部署失败"}
+        model = shell("getprop ro.product.model") or "设备已连接"
+        color_value = read_mtk_value("g_video__vid_gamut_mapping_mode")
+        dimming_value = read_mtk_value("g_video__vid_local_dimming")
+        return {"hdr": hdr, "adb": "已连接：" + model,
+                "color": color_value, "dimming": dimming_value,
+                "message": "状态已从显示器寄存器读取"}
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, P, U32, ctypes.c_size_t,
-                             ctypes.c_ssize_t) if sys.platform == "win32" else None
+    def set_busy(value, message=None):
+        busy["value"] = value
+        state = "disabled" if value else "normal"
+        refresh_btn.configure(state=state)
+        sync_btn.configure(state=state)
+        if message:
+            action_var.set(message)
 
-state = {"last": None, "deployed": False, "force": True, "hwnd": None, "icon": False}
+    def run_job(job, on_done):
+        if busy["value"] or closing["value"]:
+            return
+        set_busy(True, "正在读取/同步…")
+        def worker():
+            try:
+                result = job()
+            except Exception as exc:
+                result = {"hdr": None, "adb": "状态异常", "color": None,
+                          "dimming": None, "message": "%s: %s" % (type(exc).__name__, exc)}
+            if closing["value"]:
+                return
+            try:
+                root.after(0, lambda: (set_busy(False), on_done(result)))
+            except tk.TclError:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
+    def refresh_status():
+        run_job(lambda: collect_snapshot(read_hdr()), show_snapshot)
 
-def tick():
-    hdr = read_hdr()
-    if not state["force"] and (hdr is None or hdr == state["last"]):
-        return
-    if hdr is None:
-        return
-    state["force"] = False
-    time.sleep(SETTLE)
-    cs, ld = HDR if hdr else SDR
-    ok, state["deployed"] = apply(cs, ld, state["deployed"])
-    state["last"] = hdr if ok else None     # 失败就下一轮重试
+    def sync_now():
+        def job():
+            hdr = read_hdr()
+            if hdr is None:
+                return {"hdr": None, "adb": "未核验", "color": None, "dimming": None,
+                        "message": "读不到 Windows HDR 状态，未执行写入"}
+            cs, ld = HDR if hdr else SDR
+            ok, deployed = apply(cs, ld, runtime["deployed"])
+            runtime["deployed"] = deployed
+            runtime["last_hdr"] = hdr
+            snapshot = collect_snapshot(hdr)
+            snapshot["message"] = "同步与寄存器回读成功" if ok else "写入后寄存器未达到目标；请看上方核验值"
+            return snapshot
+        run_job(job, show_snapshot)
 
+    refresh_btn.configure(command=refresh_status)
+    sync_btn.configure(command=sync_now)
 
-def tray_run():
-    u = ctypes.windll.user32
-    sh = ctypes.windll.shell32
-    k = ctypes.windll.kernel32
-    # 64 位 Windows：不给 argtypes/restype，句柄会被当 32 位 int 截断
-    S, Z = ctypes.c_ssize_t, ctypes.c_size_t
-    for name, args, ret in (
-        ("GetModuleHandleW", [ctypes.c_wchar_p], P),
-        ("LoadIconW", [P, P], P),
-        ("RegisterClassW", [P], I32),
-        ("CreateWindowExW", [U32, ctypes.c_wchar_p, ctypes.c_wchar_p, U32,
-                             I32, I32, I32, I32, P, P, P, P], P),
-        ("DefWindowProcW", [P, U32, Z, S], S),
-        ("CreatePopupMenu", [], P),
-        ("AppendMenuW", [P, U32, Z, ctypes.c_wchar_p], I32),
-        ("GetCursorPos", [P], I32),
-        ("TrackPopupMenu", [P, U32, I32, I32, I32, P, P], I32),
-        ("DestroyMenu", [P], I32),
-        ("SetTimer", [P, Z, U32, P], Z),
-        ("PostQuitMessage", [I32], None),
-        ("GetMessageW", [P, P, U32, U32], I32),
-        ("TranslateMessage", [P], I32),
-        ("DispatchMessageW", [P], S),
-    ):
-        f = getattr(k if name == "GetModuleHandleW" else u, name)
-        f.argtypes, f.restype = args, ret
-    sh.Shell_NotifyIconW.argtypes, sh.Shell_NotifyIconW.restype = [U32, P], I32
+    def poll():
+        if closing["value"]:
+            return
+        if not busy["value"]:
+            auto_enabled = auto_var.get()
+            def job():
+                hdr = read_hdr()
+                note = "状态已读取"
+                if auto_enabled and hdr is not None and hdr != runtime["last_hdr"]:
+                    time.sleep(SETTLE)
+                    cs, ld = HDR if hdr else SDR
+                    ok, deployed = apply(cs, ld, runtime["deployed"])
+                    runtime["deployed"] = deployed
+                    runtime["last_hdr"] = hdr
+                    note = "HDR 状态变化：" + ("已同步" if ok else "同步未确认，请看寄存器回读")
+                snapshot = collect_snapshot(hdr)
+                snapshot["message"] = note if note != "状态已读取" else snapshot.get("message", note)
+                return snapshot
+            run_job(job, show_snapshot)
+        root.after(1800, poll)
 
-    hinst = k.GetModuleHandleW(None)
-    icon = u.LoadIconW(None, P(32512))
+    def close_panel():
+        if closing["value"]:
+            return
+        closing["value"] = True
+        set_busy(True, "正在关闭并清理本程序的 ADB 后台进程…")
+        def cleanup():
+            stop_runtime()
+            try:
+                root.after(0, root.destroy)
+            except tk.TclError:
+                pass
+        threading.Thread(target=cleanup, daemon=True).start()
 
-    def proc(hwnd, msg, w, l):
-        if msg == 0x8001:                       # 托盘回调
-            if (l & 0xFFFF) == 0x0205:          # 右键
-                menu = u.CreatePopupMenu()
-                u.AppendMenuW(menu, 0, 1, "立即同步")
-                u.AppendMenuW(menu, 0, 2, "退出")
-                pt = POINT()
-                u.GetCursorPos(ctypes.byref(pt))
-                cmd = u.TrackPopupMenu(menu, 0x0102, pt.x, pt.y, 0, hwnd, None)
-                u.DestroyMenu(menu)
-                if cmd == 1:
-                    state["force"] = True
-                    tick()
-                elif cmd == 2:
-                    u.PostQuitMessage(0)
-            elif (l & 0xFFFF) == 0x0203:        # 双击 = 立即同步
-                state["force"] = True
-                tick()
-            return 0
-        if msg in (0x0113, 0x007E, 0x001A, 0x0218):   # TIMER / 显示变化 / 设置变化 / 唤醒
-            tick()
-            return 0
-        if msg in (0x0002, 0x0011, 0x0016):
-            if state["icon"]:
-                nim = NID()
-                nim.size, nim.hwnd, nim.id = ctypes.sizeof(NID), hwnd, 1
-                sh.Shell_NotifyIconW(2, ctypes.byref(nim))
-            u.PostQuitMessage(0)
-            return 0
-        return u.DefWindowProcW(hwnd, msg, w, l)
-
-    cb = WNDPROC(proc)
-    wc = WNDCLASS()
-    wc.wndproc = P(ctypes.cast(cb, P).value)
-    wc.inst, wc.cls = P(hinst), APP_CLS
-    u.RegisterClassW(ctypes.byref(wc))
-    hwnd = u.CreateWindowExW(0, APP_CLS, APP_CLS, 0, 0, 0, 0, 0, None, None, P(hinst), None)
-    state["hwnd"], state["icon"] = hwnd, True
-
-    nid = NID()
-    nid.size, nid.hwnd, nid.id = ctypes.sizeof(NID), hwnd, 1
-    nid.flags, nid.msg, nid.icon = 7, 0x8001, icon
-    nid.tip = "HDR OSD 联动：SDR=sRGB/控光关，HDR=自动/控光高"
-    sh.Shell_NotifyIconW(0, ctypes.byref(nid))     # NIM_ADD
-
-    u.SetTimer(hwnd, 1, int(POLL * 1000), None)
-    tick()
-    m = MSG()
-    while u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
-        u.TranslateMessage(ctypes.byref(m))
-        u.DispatchMessageW(ctypes.byref(m))
-    sh.Shell_NotifyIconW(2, ctypes.byref(nid))     # NIM_DELETE
-
-
-APP_CLS = "HdrOsdSyncWindow"
+    exit_btn.configure(command=close_panel)
+    root.protocol("WM_DELETE_WINDOW", close_panel)
+    root.after(150, poll)
+    root.mainloop()
+    return 0
 
 
 def main():
     if "--discover" in sys.argv:
-        ip = discover()
+        try:
+            ip = discover()
+        finally:
+            stop_runtime()
         print(ip or "没找到，检查显示器 ADB 调试是否开启、是否同网段")
         return 0
     if "--once" in sys.argv:
         hdr = read_hdr()
         if hdr is None:
             print("读不到 HDR 状态（需要 Windows 10 1709+），可用 `python hdrosd.py sdr / hdr` 强制")
+            stop_runtime()
             return 1
         cs, ld = HDR if hdr else SDR
-        ok, _ = apply(cs, ld, False)
+        try:
+            ok, _ = apply(cs, ld, False)
+        finally:
+            stop_runtime()
         return 0 if ok else 1
     if len(sys.argv) > 1 and sys.argv[1] in ("sdr", "hdr"):
         cs, ld = HDR if sys.argv[1] == "hdr" else SDR
-        return 0 if apply(cs, ld, False)[0] else 1
+        try:
+            ok, _ = apply(cs, ld, False)
+        finally:
+            stop_runtime()
+        return 0 if ok else 1
     if sys.platform != "win32":
         print("常驻需要 Windows；诊断用 --discover / --once")
         return 1
     log("启动，显示器=%s" % (MONITOR_IP or "自动发现"))
-    tray_run()
-    return 0
+    return panel_run()
 
 
 if __name__ == "__main__":

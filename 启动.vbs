@@ -1,4 +1,4 @@
-' Start hdrosd.py hidden in the system tray (no console window).
+' Launch the HDR OSD status panel without a console window.
 Option Explicit
 Dim sh, fso, here, cmd
 Set sh = CreateObject("WScript.Shell")
