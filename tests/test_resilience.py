@@ -71,7 +71,7 @@ class ResilienceTests(unittest.TestCase):
         self.assertFalse(deployed)
 
     def test_lost_helper_after_device_restart_is_redeployed_on_retry(self):
-        values = {hdrosd._REGISTER_CS: 3, hdrosd._REGISTER_LD: 0,
+        values = {hdrosd._REGISTER_LD: 0,
                   hdrosd._REGISTER_BACKLIGHT: 42}
         with patch("hdrosd.connect", return_value=True), \
              patch("hdrosd.read_mtk_values", side_effect=({}, values)), \
@@ -88,11 +88,11 @@ class ResilienceTests(unittest.TestCase):
 
     def test_connection_failures_back_off_and_recovery_resets_delay(self):
         agent = hdrosd.MonitorAgent(FakeTray())
-        values = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+        values = {"connected": True, "dimming": 0, "brightness": 42}
         with patch("hdrosd.connect", side_effect=[False] * 5 + [True]), \
              patch("hdrosd.deploy_jar", return_value=True), \
              patch("hdrosd.read_mtk_values", return_value={
-                 hdrosd._REGISTER_CS: 3, hdrosd._REGISTER_LD: 0,
+                 hdrosd._REGISTER_LD: 0,
                  hdrosd._REGISTER_BACKLIGHT: 42}), \
              patch("hdrosd.read_hdr", return_value=False), \
              patch("hdrosd.time.monotonic", return_value=100.0):
@@ -116,7 +116,7 @@ class ResilienceTests(unittest.TestCase):
     def test_unknown_hdr_is_published_and_same_known_mode_recovers(self):
         tray = Mock()
         agent = hdrosd.MonitorAgent(tray)
-        agent.snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+        agent.snapshot = {"connected": True, "dimming": 0, "brightness": 42}
         agent.next_refresh = float("inf")
         with patch("hdrosd.read_hdr", side_effect=(True, None, True)), \
              patch("hdrosd.time.monotonic", return_value=10.0):
@@ -130,7 +130,7 @@ class ResilienceTests(unittest.TestCase):
     def test_known_hdr_recovers_after_another_thread_published_unknown(self):
         tray = Mock()
         agent = hdrosd.MonitorAgent(tray)
-        agent.snapshot = {"connected": True, "color": 0, "dimming": 3, "brightness": 42}
+        agent.snapshot = {"connected": True, "dimming": 3, "brightness": 42}
         agent.next_refresh = float("inf")
         agent._publish(True)
         agent._publish(None)

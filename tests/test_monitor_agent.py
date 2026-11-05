@@ -45,7 +45,7 @@ class MonitorAgentTests(unittest.TestCase):
     def setUp(self):
         self.tray = FakeTray()
         self.agent = hdrosd.MonitorAgent(self.tray)
-        self.agent.snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+        self.agent.snapshot = {"connected": True, "dimming": 0, "brightness": 42}
 
     def test_ordered_plan_matches_each_keypress_at_both_limits(self):
         randomizer = random.Random(42)
@@ -155,11 +155,26 @@ class MonitorAgentTests(unittest.TestCase):
         with patch("hdrosd.read_hdr", return_value=True), \
              patch("hdrosd.apply", return_value=(True, True)) as apply, \
              patch("hdrosd.collect_monitor_snapshot", return_value=(
-                 {"connected": True, "color": 3, "dimming": 0, "brightness": 42}, True
+                 {"connected": True, "dimming": 0, "brightness": 42}, True
              )):
             self.agent._sync(True)
-        apply.assert_called_once_with(0, 3, False, expected_hdr=True)
+        apply.assert_called_once_with(3, False, expected_hdr=True)
         self.assertIsNone(self.agent.tracker.confirmed)
+
+    def test_apply_writes_only_local_dimming_and_never_gamut(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.shell", side_effect=["", "3"]) as shell, \
+             patch("hdrosd.read_mtk_values", return_value={hdrosd._REGISTER_LD: 3}), \
+             patch("hdrosd.time.sleep"):
+            ok, deployed = hdrosd.apply(3, True)
+        self.assertTrue(ok)
+        self.assertTrue(deployed)
+        command = shell.call_args_list[0].args[0]
+        self.assertIn(hdrosd.jni(hdrosd._REGISTER_LD, 3), command)
+        self.assertNotIn("gamut", command)
+        for key in ("tv_picture_advanced_video_color_space",
+                    "tv_picture_video_color_space"):
+            self.assertNotIn(key, command)
 
     def test_tooltip_contains_only_requested_fields(self):
         self.agent._publish(False)
@@ -434,7 +449,6 @@ class MonitorAgentTests(unittest.TestCase):
 
     def test_backlight_register_is_batched_with_display_state(self):
         actual = {
-            hdrosd._REGISTER_CS: 0,
             hdrosd._REGISTER_LD: 3,
             hdrosd._REGISTER_BACKLIGHT: 57,
         }
@@ -442,7 +456,7 @@ class MonitorAgentTests(unittest.TestCase):
              patch("hdrosd.read_mtk_values", return_value=actual) as read_values:
             snapshot, deployed = hdrosd.collect_monitor_snapshot(True)
         read_values.assert_called_once_with((
-            hdrosd._REGISTER_CS, hdrosd._REGISTER_LD, hdrosd._REGISTER_BACKLIGHT
+            hdrosd._REGISTER_LD, hdrosd._REGISTER_BACKLIGHT
         ))
         self.assertTrue(deployed)
         self.assertEqual(snapshot["brightness"], 57)

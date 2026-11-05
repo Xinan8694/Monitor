@@ -21,8 +21,8 @@ ROOT = os.path.dirname(HERE)
 MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
 ADB = next((path for path in (os.path.join(ROOT, "adb.exe"), os.path.join(HERE, "adb.exe"))
             if os.path.isfile(path)), "adb")
-SDR = (3, 0)           # (色域=sRGB, 控光=关)
-HDR = (0, 3)           # (色域=自动, 控光=高)
+SDR = 0                # SDR 分区控光=关；色域不写入，交给显示器 OSD 与系统颜色管理
+HDR = 3                # HDR 分区控光=高
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
 SETTLE = 0.5           # HDR 切换后短暂等待显示器完成握手（秒）
 HDR_POLL_MS = 250      # Windows HDR 状态轮询间隔
@@ -40,8 +40,7 @@ LOG = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "hdrosd.log")
 IFS = "\\${IFS}"
 BROADCAST = "am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7"
 
-# 值表：色域 0自动 3sRGB 4AdobeRGB 5BT2020 6DCI-P3 7BT709；控光 0关 1低 2中 3高
-KEYS_CS = ("tv_picture_advanced_video_color_space", "tv_picture_video_color_space")
+# 值表：控光 0关 1低 2中 3高；色域寄存器不再由本程序写入
 KEYS_LD = ("picture_local_dimming", "tv_picture_video_local_dimming")
 
 
@@ -364,8 +363,8 @@ def deploy_jar():
     return not result.startswith("ERR ")
 
 
-def apply(cs, ld, deployed, expected_hdr=None):
-    """写入目标设置，并以 MTK 寄存器回读结果确认是否真的生效。"""
+def apply(ld, deployed, expected_hdr=None):
+    """写入目标分区控光，并以 MTK 寄存器回读结果确认是否真的生效。"""
     if not connect():
         log("显示器 ADB 连不上")
         return False, deployed
@@ -381,9 +380,7 @@ def apply(cs, ld, deployed, expected_hdr=None):
         log("写入前 HDR 状态已变化，取消过期配置")
         return False, deployed
 
-    cmds = [jni("g_video__vid_gamut_mapping_mode", cs),
-            jni("g_video__vid_local_dimming", ld)]
-    cmds += ["settings put global %s %d" % (k, cs) for k in KEYS_CS]
+    cmds = [jni("g_video__vid_local_dimming", ld)]
     cmds += ["settings put global %s %d" % (k, ld) for k in KEYS_LD]
     cmds.append(BROADCAST)
     result = shell("; ".join(cmds), timeout=15)
@@ -393,27 +390,25 @@ def apply(cs, ld, deployed, expected_hdr=None):
 
     time.sleep(0.15)
     settings_output = shell(
-        "settings get global %s; settings get global %s" % (KEYS_CS[0], KEYS_LD[0]),
+        "settings get global %s" % KEYS_LD[0],
         timeout=5,
     )
     settings_values = [line.strip() for line in settings_output.splitlines() if line.strip()]
-    settings_ok = settings_values[-2:] == [str(cs), str(ld)]
-    actual = read_mtk_values(("g_video__vid_gamut_mapping_mode", "g_video__vid_local_dimming"))
-    actual_cs = actual.get("g_video__vid_gamut_mapping_mode")
+    settings_ok = settings_values[-1:] == [str(ld)]
+    actual = read_mtk_values(("g_video__vid_local_dimming",))
     actual_ld = actual.get("g_video__vid_local_dimming")
-    registers_ok = actual_cs == cs and actual_ld == ld
+    registers_ok = actual_ld == ld
     if not settings_ok:
         log("Android settings 回读不一致")
-    if actual_cs is None or actual_ld is None:
+    if actual_ld is None:
         log("未能从 MTK 寄存器回读实际值；不报告同步成功")
     elif not registers_ok:
-        log("寄存器未到目标值：色域=%s（目标 %d），控光=%s（目标 %d）" %
-            (actual_cs, cs, actual_ld, ld))
+        log("寄存器未到目标值：控光=%s（目标 %d）" % (actual_ld, ld))
     else:
-        log("MTK 寄存器确认：色域=%d，控光=%d" % (actual_cs, actual_ld))
+        log("MTK 寄存器确认：控光=%d" % actual_ld)
     ok = settings_ok and registers_ok
-    log("HDR %s -> 色域 %d / 控光 %d：%s" %
-        ("开" if (cs, ld) == HDR else "关", cs, ld, "成功" if ok else "未生效/未确认"))
+    log("HDR %s -> 控光 %d：%s" %
+        ("开" if ld == HDR else "关", ld, "成功" if ok else "未生效/未确认"))
     return ok, deployed
 
 
@@ -530,7 +525,6 @@ def enable_kill_on_close_job():
     return True
 
 
-_REGISTER_CS = "g_video__vid_gamut_mapping_mode"
 _REGISTER_LD = "g_video__vid_local_dimming"
 _REGISTER_BACKLIGHT = "g_disp__disp_back_light"
 BACKLIGHT_MIN = 1
@@ -542,25 +536,25 @@ def profile_matches(snapshot, hdr):
     if hdr is None:
         return False
     expected = HDR if hdr else SDR
-    return (snapshot.get("color"), snapshot.get("dimming")) == expected
+    return snapshot.get("dimming") == expected
 
 
 def collect_monitor_snapshot(deployed):
     """Read actual MTK values; reset deployment after disconnect or helper loss."""
-    unavailable = {"connected": False, "color": None, "dimming": None, "brightness": None}
+    unavailable = {"connected": False, "dimming": None, "brightness": None}
     if not connect():
         return unavailable, False
     if not deployed:
         deployed = deploy_jar()
     if not deployed:
         return unavailable, False
-    actual = read_mtk_values((_REGISTER_CS, _REGISTER_LD, _REGISTER_BACKLIGHT))
-    if all(actual.get(key) is None for key in (_REGISTER_CS, _REGISTER_LD, _REGISTER_BACKLIGHT)):
+    actual = read_mtk_values((_REGISTER_LD, _REGISTER_BACKLIGHT))
+    if all(actual.get(key) is None for key in (_REGISTER_LD, _REGISTER_BACKLIGHT)):
         # The device can reboot between polls and lose the remote jar while ADB
         # already appears connected again. Retry deployment with connection backoff.
         log("显示器寄存器全部不可读；下次重连将重新部署工具")
         return unavailable, False
-    return {"connected": True, "color": actual.get(_REGISTER_CS),
+    return {"connected": True,
             "dimming": actual.get(_REGISTER_LD),
             "brightness": actual.get(_REGISTER_BACKLIGHT)}, deployed
 
@@ -691,7 +685,7 @@ class MonitorAgent:
         self.stop_event = threading.Event()
         self.thread = None
         self.tracker = HDRTransitionGuard(SETTLE)
-        self.snapshot = {"connected": False, "color": None, "dimming": None, "brightness": None}
+        self.snapshot = {"connected": False, "dimming": None, "brightness": None}
         self.deployed = False
         self.next_refresh = 0.0
         self.next_connect = 0.0
@@ -852,7 +846,7 @@ class MonitorAgent:
             self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
         except Exception as exc:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
-            self.snapshot = {"connected": False, "color": None,
+            self.snapshot = {"connected": False,
                              "dimming": None, "brightness": None}
             self.deployed = False
         finally:
@@ -899,8 +893,8 @@ class MonitorAgent:
             self.tracker.mark_applied(hdr, now)
             self._publish(hdr)
             return
-        cs, ld = HDR if hdr else SDR
-        ok, self.deployed = apply(cs, ld, self.deployed, expected_hdr=hdr)
+        ld = HDR if hdr else SDR
+        ok, self.deployed = apply(ld, self.deployed, expected_hdr=hdr)
         after = read_hdr()
         if after is not hdr:
             self.tracker.mark_changed_during_write(after, time.monotonic())
@@ -1004,16 +998,16 @@ def main():
             print("读不到 HDR 状态（需要 Windows 10 1709+）；为安全起见不猜测 SDR")
             stop_runtime()
             return 1
-        cs, ld = HDR if hdr else SDR
+        ld = HDR if hdr else SDR
         try:
-            ok, _ = apply(cs, ld, False, expected_hdr=hdr)
+            ok, _ = apply(ld, False, expected_hdr=hdr)
         finally:
             stop_runtime()
         return 0 if ok else 1
     if len(sys.argv) > 1 and sys.argv[1] in ("sdr", "hdr"):
-        cs, ld = HDR if sys.argv[1] == "hdr" else SDR
+        ld = HDR if sys.argv[1] == "hdr" else SDR
         try:
-            ok, _ = apply(cs, ld, False)
+            ok, _ = apply(ld, False)
         finally:
             stop_runtime()
         return 0 if ok else 1
