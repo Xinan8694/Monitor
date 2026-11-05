@@ -64,6 +64,17 @@ class SIZE(ctypes.Structure):
     _fields_ = [("cx", LONG), ("cy", LONG)]
 
 
+class TEXTMETRICW(ctypes.Structure):
+    _fields_ = [(name, LONG) for name in (
+        "tmHeight", "tmAscent", "tmDescent", "tmInternalLeading",
+        "tmExternalLeading", "tmAveCharWidth", "tmMaxCharWidth", "tmWeight",
+        "tmOverhang", "tmDigitizedAspectX", "tmDigitizedAspectY")] + [
+        (name, ctypes.c_wchar) for name in ("tmFirstChar", "tmLastChar",
+                                            "tmDefaultChar", "tmBreakChar")] + [
+        (name, ctypes.c_ubyte) for name in ("tmItalic", "tmUnderlined", "tmStruckOut",
+                                           "tmPitchAndFamily", "tmCharSet")]
+
+
 class RECT(ctypes.Structure):
     _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
 
@@ -314,6 +325,8 @@ class WindowsTray:
         self._gdi32.GetTextExtentPoint32W.argtypes = [P, ctypes.c_wchar_p, INT,
                                                      ctypes.POINTER(SIZE)]
         self._gdi32.GetTextExtentPoint32W.restype = ctypes.c_int
+        self._gdi32.GetTextMetricsW.argtypes = [P, ctypes.POINTER(TEXTMETRICW)]
+        self._gdi32.GetTextMetricsW.restype = ctypes.c_int
 
     def _icon_layout_for_current_dpi(self):
         dpi = 96
@@ -363,9 +376,9 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
-            # A tray icon has a square canvas, unlike Explorer's wider ENG
-            # indicator. Keep the font's natural proportions and reduce its
-            # size only as needed to fit all three letters.
+            # Try the natural face first, then one pixel less average width.
+            # This allows a slightly larger size without the heavy squeezing
+            # of the earlier fixed-width font. Never draw a label that overflows.
             for size in range(font_size, 5, -1):
                 candidate = self._gdi32.CreateFontW(
                     -size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -374,17 +387,38 @@ class WindowsTray:
                 if not candidate:
                     return None
                 previous = self._gdi32.SelectObject(dc, candidate)
-                extent = SIZE()
+                extent, metrics = SIZE(), TEXTMETRICW()
                 measured = self._gdi32.GetTextExtentPoint32W(
                     dc, glyph, len(glyph), ctypes.byref(extent)
                 )
                 if measured and extent.cx <= width and extent.cy <= height:
                     font, old_font = candidate, previous
                     break
+                can_condense = (glyph != "?" and measured and extent.cy <= height
+                                and self._gdi32.GetTextMetricsW(dc, ctypes.byref(metrics))
+                                and metrics.tmAveCharWidth > 1)
                 self._gdi32.SelectObject(dc, previous)
                 self._gdi32.DeleteObject(candidate)
                 if not measured:
                     return None
+                if can_condense:
+                    candidate = self._gdi32.CreateFontW(
+                        -size, metrics.tmAveCharWidth - 1, 0, 0, FONT_WEIGHT, 0, 0, 0,
+                        DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE,
+                    )
+                    if not candidate:
+                        return None
+                    previous = self._gdi32.SelectObject(dc, candidate)
+                    measured = self._gdi32.GetTextExtentPoint32W(
+                        dc, glyph, len(glyph), ctypes.byref(extent)
+                    )
+                    if measured and extent.cx <= width and extent.cy <= height:
+                        font, old_font = candidate, previous
+                        break
+                    self._gdi32.SelectObject(dc, previous)
+                    self._gdi32.DeleteObject(candidate)
+                    if not measured:
+                        return None
             if not font:
                 return None
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
