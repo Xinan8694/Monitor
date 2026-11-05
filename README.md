@@ -141,6 +141,6 @@ pythonw.exe -B app\hdrosd.py
 
 ## 工作原理与致谢
 
-程序使用 Windows `DisplayConfigGetDeviceInfo` 读取 HDR enabled 标志；多屏目标不明确或状态未知时，不进行 HDR 配置写入。通过无线 ADB 写入 MTK 寄存器及对应 Android settings，并发送画质刷新广播；写入前后检查 HDR 状态，通过实际寄存器回读判断是否匹配。
+程序使用 Windows `DisplayConfigGetDeviceInfo` 读取 Advanced Color 状态：优先采用 `GET_ADVANCED_COLOR_INFO_2` 的 `activeColorMode`，老系统回退到标志位解码（enabled 且未强制广色域才算 HDR），因此 SDR 下开启「自动管理应用的颜色」（WCG 模式）不会被误判为 HDR；多屏目标不明确或状态未知时，不进行 HDR 配置写入。通过无线 ADB 写入 MTK 寄存器及对应 Android settings，并发送画质刷新广播；写入前后检查 HDR 状态，通过实际寄存器回读判断是否匹配。
 
 `app/MtkDirectTool.jar` 是寄存器读写辅助工具，来自 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT；其 README 说明原出自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)）。缺少该工具时，程序不会把仅写入 Android settings 当作已确认同步。
