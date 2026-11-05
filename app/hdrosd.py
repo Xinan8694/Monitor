@@ -11,11 +11,16 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+# Keep extracted application folders free of Python bytecode caches.
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 
 # ── 配置 ──────────────────────────────────────────────────────────
 MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
-ADB = os.path.join(HERE, "adb.exe") if os.path.isfile(os.path.join(HERE, "adb.exe")) else "adb"
+ADB = next((path for path in (os.path.join(ROOT, "adb.exe"), os.path.join(HERE, "adb.exe"))
+            if os.path.isfile(path)), "adb")
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
@@ -26,6 +31,8 @@ STATUS_REFRESH_SEC = 4.0  # 寄存器状态刷新间隔，避免频繁访问 ADB
 _ADB_GUARD = threading.RLock()
 _ADB_PROCESSES = set()
 _SHUTTING_DOWN = False
+_LOG_LOCK = threading.Lock()
+LOG_MAX_BYTES = 1024 * 1024
 
 JAR = os.path.join(HERE, "MtkDirectTool.jar")          # 5KB，直写 MTK 寄存器
 REMOTE_JAR = "/data/data/mitv.service/cache/MtkDirectTool.jar"
@@ -39,13 +46,19 @@ KEYS_LD = ("picture_local_dimming", "tv_picture_video_local_dimming")
 
 
 def log(msg):
-    line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line) if "--once" in sys.argv or "--discover" in sys.argv else None
-    try:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+    with _LOG_LOCK:
+        try:
+            if os.path.isfile(LOG) and os.path.getsize(LOG) >= LOG_MAX_BYTES:
+                try:
+                    os.replace(LOG, LOG + ".1")
+                except OSError:
+                    pass  # Logging should never prevent monitoring.
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
 
 # ── Windows HDR 状态 ───────────────────────────────────────────────
@@ -185,7 +198,10 @@ def adb(*args, timeout=10):
             _ADB_PROCESSES.add(process)
         try:
             output, _ = process.communicate(timeout=timeout)
-            return (output or "").strip()
+            output = (output or "").strip()
+            if process.returncode:
+                return "ERR adb 退出码 %s：%s" % (process.returncode, output)
+            return output
         except subprocess.TimeoutExpired:
             process.kill()
             output, _ = process.communicate()
@@ -217,6 +233,8 @@ def stop_runtime():
                 process.kill()
             except OSError:
                 pass
+        except OSError:
+            pass
     env = os.environ.copy()
     env["ANDROID_ADB_SERVER_PORT"] = "5038"
     options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
@@ -302,8 +320,8 @@ def _batch_read_shell_command(keys):
     command = (
         "rm -f " + MTK_BATCH_RESULT + "; "
         + jni_command("batchGet", *safe_keys) + " >/dev/null; "
-        + "i=0; while [ $i -lt 20 ] && [ ! -f " + MTK_BATCH_RESULT
-        + " ]; do sleep 0.05; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
+        + "i=0; while [ $i -lt 50 ] && [ ! -f " + MTK_BATCH_RESULT
+        + " ]; do sleep 0.02; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
     )
     return command, safe_keys
 
@@ -342,8 +360,8 @@ def deploy_jar():
     if adb("-s", serial(), "push", JAR, "/sdcard/MtkDirectTool.jar", timeout=30).startswith("ERR "):
         return False
     cp = "".join(IFS + a for a in ("cp", "/sdcard/MtkDirectTool.jar", REMOTE_JAR))
-    shell('service call TvService 3 s16 "sh -c eval' + cp + '"')
-    return True
+    result = shell('service call TvService 3 s16 "sh -c eval' + cp + '"')
+    return not result.startswith("ERR ")
 
 
 def apply(cs, ld, deployed, expected_hdr=None):
@@ -415,7 +433,7 @@ def _startup_command():
         pythonw = os.path.join(os.path.dirname(executable), "pythonw.exe")
         if os.path.isfile(pythonw):
             executable = pythonw
-    return '"%s" "%s"' % (executable, os.path.abspath(__file__))
+    return '"%s" -B "%s"' % (executable, os.path.abspath(__file__))
 
 
 def ensure_autostart():
@@ -528,15 +546,20 @@ def profile_matches(snapshot, hdr):
 
 
 def collect_monitor_snapshot(deployed):
-    """Read connection and actual MTK values, including the backlight percentage."""
+    """Read actual MTK values; reset deployment after disconnect or helper loss."""
+    unavailable = {"connected": False, "color": None, "dimming": None, "brightness": None}
     if not connect():
-        return {"connected": False, "color": None, "dimming": None, "brightness": None}, deployed
+        return unavailable, False
     if not deployed:
         deployed = deploy_jar()
     if not deployed:
-        return {"connected": True, "color": None, "dimming": None,
-                "brightness": None}, False
+        return unavailable, False
     actual = read_mtk_values((_REGISTER_CS, _REGISTER_LD, _REGISTER_BACKLIGHT))
+    if all(actual.get(key) is None for key in (_REGISTER_CS, _REGISTER_LD, _REGISTER_BACKLIGHT)):
+        # The device can reboot between polls and lose the remote jar while ADB
+        # already appears connected again. Retry deployment with connection backoff.
+        log("显示器寄存器全部不可读；下次重连将重新部署工具")
+        return unavailable, False
     return {"connected": True, "color": actual.get(_REGISTER_CS),
             "dimming": actual.get(_REGISTER_LD),
             "brightness": actual.get(_REGISTER_BACKLIGHT)}, deployed
@@ -572,10 +595,46 @@ def set_backlight(value, deployed):
     return True, deployed, actual
 
 
-def step_backlight(delta, deployed, known_connected=False):
-    """Apply queued 5-point steps with a fresh backlight read and one write/readback round-trip."""
-    if (isinstance(delta, bool) or not isinstance(delta, int) or not delta
-            or delta % 5):
+class BrightnessPlan:
+    """Compact, ordered composition of clamped key presses for any starting value."""
+    def __init__(self):
+        self.offset = 0
+        self.low = BACKLIGHT_MIN
+        self.high = BACKLIGHT_MAX
+        self.count = 0
+
+    def __bool__(self):
+        return self.count > 0
+
+    def apply(self, value):
+        return max(self.low, min(self.high, value + self.offset))
+
+    def add(self, delta):
+        self.offset += delta
+        self.low = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, self.low + delta))
+        self.high = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, self.high + delta))
+        # Once constant, offsets outside this range do not affect the result.
+        self.offset = max(BACKLIGHT_MIN - BACKLIGHT_MAX,
+                          min(BACKLIGHT_MAX - BACKLIGHT_MIN, self.offset))
+        self.count += 1
+
+    def extend(self, other):
+        if not other:
+            return
+        self.low, self.high = other.apply(self.low), other.apply(self.high)
+        self.offset = max(BACKLIGHT_MIN - BACKLIGHT_MAX,
+                          min(BACKLIGHT_MAX - BACKLIGHT_MIN, self.offset + other.offset))
+        self.count += other.count
+
+    def __repr__(self):
+        return "BrightnessPlan(count=%d, offset=%d, range=%d..%d)" % (
+            self.count, self.offset, self.low, self.high)
+
+
+def step_backlight(delta, deployed, known_connected=False, current=None):
+    """Use a confirmed snapshot when available; always verify the resulting write."""
+    if not ((isinstance(delta, BrightnessPlan) and delta) or
+            (not isinstance(delta, bool) and isinstance(delta, int) and delta and not delta % 5)):
         log("拒绝无效的背光步进：%r" % (delta,))
         return False, deployed, None
     if not known_connected and not connect():
@@ -590,7 +649,9 @@ def step_backlight(delta, deployed, known_connected=False):
         log("快捷键调节背光失败：MtkDirectTool.jar 部署失败")
         return False, False, None
 
-    current = read_mtk_value(_REGISTER_BACKLIGHT)
+    if (not known_connected or isinstance(current, bool) or not isinstance(current, int)
+            or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+        current = read_mtk_value(_REGISTER_BACKLIGHT)
     if current is None and known_connected:
         if connect():
             current = read_mtk_value(_REGISTER_BACKLIGHT)
@@ -598,15 +659,18 @@ def step_backlight(delta, deployed, known_connected=False):
             or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
         log("快捷键调节背光失败：读不到有效的当前背光值")
         return False, deployed, None
-    target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+    target = (delta.apply(current) if isinstance(delta, BrightnessPlan) else
+              max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta)))
     if target == current:
         return True, deployed, current
 
     readback_command, readback_keys = _batch_read_shell_command((_REGISTER_BACKLIGHT,))
+    write_started = time.monotonic()
     result = shell(
         jni(_REGISTER_BACKLIGHT, target) + "; " + readback_command,
         timeout=10,
     )
+    log("快捷键背光写入及回读耗时：%.0fms" % ((time.monotonic() - write_started) * 1000))
     if result.startswith("ERR "):
         log("设置背光命令失败：%s" % result[:120])
         return False, deployed, None
@@ -632,58 +696,121 @@ class MonitorAgent:
         self.next_refresh = 0.0
         self.next_connect = 0.0
         self.connection_failures = 0
-        self.last_hdr = None
         self._brightness_lock = threading.Lock()
         self._brightness_condition = threading.Condition(self._brightness_lock)
         self._device_io_lock = threading.RLock()
-        self._pending_brightness_steps = 0
+        self._pending_brightness_plan = BrightnessPlan()
         self._brightness_due = 0.0
         self._brightness_thread = None
+        self._brightness_target = None
+        self._brightness_queued_at = None
+        self._brightness_hud_shown = False
+        self._brightness_inflight = False
 
     def request_brightness_step(self, delta):
         """Queue a five-point hotkey step and wake the dedicated worker immediately."""
         if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-5, 5):
             return False
         with self._brightness_condition:
-            self._pending_brightness_steps += delta
-            self._brightness_due = time.monotonic() + 0.02
+            if not self._pending_brightness_plan:
+                self._brightness_queued_at = time.monotonic()
+            self._pending_brightness_plan.add(delta)
+            self._brightness_due = time.monotonic()
+            current = self._brightness_target
+            if current is None and self.snapshot.get("connected"):
+                current = self.snapshot.get("brightness")
+            if (not isinstance(current, bool) and isinstance(current, int)
+                    and BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+                self._brightness_target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+                self._show_brightness_hud(self._brightness_target, "target")
+                self._brightness_hud_shown = True
             self._brightness_condition.notify()
         return True
 
+    def _show_brightness_hud(self, value, state):
+        try:
+            show = getattr(self.tray, "show_brightness", None)
+            if show:
+                show(value, state)
+        except Exception as exc:
+            log("亮度提示显示失败：%s" % exc)
+
     def _apply_pending_brightness(self, now):
         with self._brightness_lock:
-            delta = self._pending_brightness_steps
+            delta = self._pending_brightness_plan
             if not delta or now < self._brightness_due:
                 return
-            self._pending_brightness_steps = 0
+            self._pending_brightness_plan = BrightnessPlan()
+            self._brightness_inflight = True
+            queued_at = self._brightness_queued_at
+            self._brightness_queued_at = None
         ok, actual = False, None
         started = time.monotonic()
+        if queued_at is not None:
+            log("快捷键等待工作线程：%.0fms" % ((started - queued_at) * 1000))
         try:
             with self._device_io_lock:
-                ok, self.deployed, actual = step_backlight(
-                    delta, self.deployed, bool(self.snapshot.get("connected"))
-                )
-                self.snapshot["brightness"] = actual if actual is not None else None
+                lock_wait = time.monotonic() - started
+                # Coalesce keys that arrived while background device I/O held the lock.
+                with self._brightness_lock:
+                    delta.extend(self._pending_brightness_plan)
+                    self._pending_brightness_plan = BrightnessPlan()
+                    self._brightness_queued_at = None
+                if delta:
+                    ok, self.deployed, actual = step_backlight(
+                        delta, self.deployed, bool(self.snapshot.get("connected")),
+                        self.snapshot.get("brightness")
+                    )
+                    self.snapshot["brightness"] = actual if actual is not None else None
+                else:
+                    actual = self.snapshot.get("brightness")
+                    ok = (not isinstance(actual, bool) and isinstance(actual, int)
+                          and BACKLIGHT_MIN <= actual <= BACKLIGHT_MAX)
+                log("快捷键等待设备锁：%.0fms" % (lock_wait * 1000))
         except Exception as exc:
             log("快捷键调节背光失败：%s" % exc)
         log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))
         if not ok:
-            log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
-        self._publish(read_hdr())
+            log("手动设置背光未确认：步进=%r，实际=%s" % (delta, actual))
+        # Do not let an older completion replace a newer requested target.
+        with self._brightness_lock:
+            self._brightness_inflight = False
+            if not self._pending_brightness_plan:
+                self._brightness_target = None
+                state = ("confirmed_silent" if self._brightness_hud_shown else "confirmed") if ok else "failed"
+                self._brightness_hud_shown = False
+                self._show_brightness_hud(actual if ok else None, state)
+            elif not ok:
+                # A later request will be recalculated from the next real read.
+                self._brightness_target = None
+            more_pending = bool(self._pending_brightness_plan)
+        # Do not hold the next keypress behind an unrelated HDR read or tray update.
+        if not more_pending:
+            self._publish(read_hdr())
 
     def _brightness_worker(self):
         while not self.stop_event.is_set():
-            with self._brightness_condition:
-                while not self.stop_event.is_set() and not self._pending_brightness_steps:
-                    self._brightness_condition.wait()
-                while not self.stop_event.is_set() and self._pending_brightness_steps:
-                    delay = self._brightness_due - time.monotonic()
-                    if delay <= 0:
-                        break
-                    self._brightness_condition.wait(delay)
-            if self.stop_event.is_set():
-                break
-            self._apply_pending_brightness(time.monotonic())
+            try:
+                with self._brightness_condition:
+                    while not self.stop_event.is_set() and not self._pending_brightness_plan:
+                        self._brightness_condition.wait()
+                    while not self.stop_event.is_set() and self._pending_brightness_plan:
+                        delay = self._brightness_due - time.monotonic()
+                        if delay <= 0:
+                            break
+                        self._brightness_condition.wait(delay)
+                if self.stop_event.is_set():
+                    break
+                self._apply_pending_brightness(time.monotonic())
+            except Exception as exc:
+                log("亮度线程异常，继续运行：%s: %s" % (type(exc).__name__, exc))
+                with self._brightness_condition:
+                    self._brightness_inflight = False
+                    self._brightness_target = None
+                    self._brightness_hud_shown = False
+                    self.snapshot["brightness"] = None
+                    self._show_brightness_hud(None, "failed")
+                self.stop_event.wait(1.0)
 
     def start(self):
         self._brightness_thread = threading.Thread(
@@ -710,15 +837,26 @@ class MonitorAgent:
         self.tray.update(status, kind, mode)
 
 
+    def _try_background_device_io(self):
+        # Make the pending check and non-blocking acquisition atomic relative to
+        # hotkey enqueueing; once I/O starts it cannot safely be preempted.
+        with self._brightness_lock:
+            if self._brightness_inflight or self._pending_brightness_plan:
+                return False
+            return self._device_io_lock.acquire(blocking=False)
+
     def _refresh(self, now):
+        if not self._try_background_device_io():
+            return
         try:
-            with self._device_io_lock:
-                self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+            self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
         except Exception as exc:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
-            with self._device_io_lock:
-                self.snapshot = {"connected": False, "color": None,
-                                 "dimming": None, "brightness": None}
+            self.snapshot = {"connected": False, "color": None,
+                             "dimming": None, "brightness": None}
+            self.deployed = False
+        finally:
+            self._device_io_lock.release()
         completed = time.monotonic()
         if self.snapshot.get("connected"):
             self.connection_failures = 0
@@ -738,8 +876,12 @@ class MonitorAgent:
         self._publish(hdr)
 
     def _sync(self, hdr):
-        with self._device_io_lock:
+        if not self._try_background_device_io():
+            return
+        try:
             self._sync_locked(hdr)
+        finally:
+            self._device_io_lock.release()
 
     def _sync_locked(self, hdr):
         if hdr is None or self.stop_event.is_set():
@@ -778,27 +920,39 @@ class MonitorAgent:
             self._publish(hdr)
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
-    def _run(self):
-        self.tray.update("?  分区控光:?  亮度:?", "warn", None)
-        while not self.stop_event.is_set():
-            now = time.monotonic()
-            if now >= self.next_refresh:
-                self._refresh(now)
-            hdr = read_hdr()
-            sync_due = self.tracker.observe(hdr, time.monotonic())
-            if hdr is not None and hdr != self.last_hdr:
-                self.last_hdr = hdr
-                self._publish(hdr)
-            if sync_due:
+    def _monitor_tick(self):
+        now = time.monotonic()
+        if now >= self.next_refresh:
+            self._refresh(now)
+        hdr = read_hdr()
+        sync_due = self.tracker.observe(hdr, time.monotonic())
+        # Publish unknown transitions immediately, and restore a known value if
+        # a concurrent device operation previously published an unknown state.
+        # WindowsTray.update avoids shell calls when nothing changed.
+        self._publish(hdr)
+        if sync_due:
+            if self.snapshot.get("connected"):
+                self._sync(hdr)
+            elif time.monotonic() >= self.next_connect:
+                # Connection retries are exponentially backed off when the display is offline.
+                self._refresh(time.monotonic())
                 if self.snapshot.get("connected"):
                     self._sync(hdr)
-                elif time.monotonic() >= self.next_connect:
-                    # Connection retries are exponentially backed off when the display is offline.
-                    self._refresh(time.monotonic())
-                    if self.snapshot.get("connected"):
-                        self._sync(hdr)
-                    else:
-                        self._publish(hdr)
+                else:
+                    self._publish(hdr)
+
+    def _run(self):
+        initial = True
+        while not self.stop_event.is_set():
+            try:
+                if initial:
+                    self.tray.update("?  分区控光:?  亮度:?", "warn", None)
+                    initial = False
+                self._monitor_tick()
+            except Exception as exc:
+                log("监测线程异常，稍后重试：%s: %s" % (type(exc).__name__, exc))
+                self.stop_event.wait(1.0)
+                continue
             self.stop_event.wait(HDR_POLL_MS / 1000.0)
 
 
@@ -819,17 +973,20 @@ def tray_run():
         stop_runtime()
         return 1
 
+    tray.set_error_logger(log)
     agent = MonitorAgent(tray)
     tray.set_brightness_step_callback(agent.request_brightness_step)
     if len(tray._hotkeys) != 2:
         log("Alt+方向键快捷键注册失败（可能与其他程序冲突）")
-    agent.start()
     try:
+        agent.start()
         tray.run()
     finally:
         agent.stop()
-        stop_runtime()
-        tray.close()
+        try:
+            stop_runtime()
+        finally:
+            tray.close()
     return 0
 
 
