@@ -233,6 +233,8 @@ def stop_runtime():
                 process.kill()
             except OSError:
                 pass
+        except OSError:
+            pass
     env = os.environ.copy()
     env["ANDROID_ADB_SERVER_PORT"] = "5038"
     options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
@@ -694,7 +696,6 @@ class MonitorAgent:
         self.next_refresh = 0.0
         self.next_connect = 0.0
         self.connection_failures = 0
-        self.last_hdr = None
         self._brightness_lock = threading.Lock()
         self._brightness_condition = threading.Condition(self._brightness_lock)
         self._device_io_lock = threading.RLock()
@@ -853,6 +854,7 @@ class MonitorAgent:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
             self.snapshot = {"connected": False, "color": None,
                              "dimming": None, "brightness": None}
+            self.deployed = False
         finally:
             self._device_io_lock.release()
         completed = time.monotonic()
@@ -924,9 +926,10 @@ class MonitorAgent:
             self._refresh(now)
         hdr = read_hdr()
         sync_due = self.tracker.observe(hdr, time.monotonic())
-        if hdr is not None and hdr != self.last_hdr:
-            self.last_hdr = hdr
-            self._publish(hdr)
+        # Publish unknown transitions immediately, and restore a known value if
+        # a concurrent device operation previously published an unknown state.
+        # WindowsTray.update avoids shell calls when nothing changed.
+        self._publish(hdr)
         if sync_due:
             if self.snapshot.get("connected"):
                 self._sync(hdr)
@@ -975,13 +978,15 @@ def tray_run():
     tray.set_brightness_step_callback(agent.request_brightness_step)
     if len(tray._hotkeys) != 2:
         log("Alt+方向键快捷键注册失败（可能与其他程序冲突）")
-    agent.start()
     try:
+        agent.start()
         tray.run()
     finally:
         agent.stop()
-        stop_runtime()
-        tray.close()
+        try:
+            stop_runtime()
+        finally:
+            tray.close()
     return 0
 
 

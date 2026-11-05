@@ -284,12 +284,9 @@ class WindowsTray:
         self._nid.uID = 1
         self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         self._nid.uCallbackMessage = WM_APP_TRAY
-        self._apply_icon_and_tip()
-        if not self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
-            self._user32.DestroyWindow(self._hwnd)
-            self._destroy_icons()
-            raise ctypes.WinError(ctypes.get_last_error())
-        self._added = True
+        # Explorer may not be ready yet at login; schedule the same retry used
+        # after a taskbar restart rather than quitting the resident process.
+        self._restore_tray_icon()
         self._tip_thread = threading.Thread(target=self._tip_worker, name="Tray tooltip", daemon=True)
         self._tip_thread.start()
         for hotkey_id, key, delta in (
@@ -758,16 +755,17 @@ class WindowsTray:
             self._user32.PostQuitMessage(0)
 
     def _restore_tray_icon(self):
-        """Explorer may not be ready on TaskbarCreated; retry until added."""
-        with self._lock:
-            if self._closed:
-                return
-            self._apply_icon_and_tip()
-            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-            notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
-        added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(notification)))
-        with self._lock:
-            self._added = added
+        """Retry while Explorer is unavailable; serialize against other updates."""
+        with self._notify_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._apply_icon_and_tip()
+                self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+                notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
+            added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(notification)))
+            with self._lock:
+                self._added = added
         if added:
             self._user32.KillTimer(self._hwnd, TRAY_RETRY_TIMER)
         else:

@@ -113,6 +113,68 @@ class ResilienceTests(unittest.TestCase):
         self.assertTrue(deployed)
         deploy.assert_not_called()
 
+    def test_unknown_hdr_is_published_and_same_known_mode_recovers(self):
+        tray = Mock()
+        agent = hdrosd.MonitorAgent(tray)
+        agent.snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+        agent.next_refresh = float("inf")
+        with patch("hdrosd.read_hdr", side_effect=(True, None, True)), \
+             patch("hdrosd.time.monotonic", return_value=10.0):
+            agent._monitor_tick()
+            agent._monitor_tick()
+            agent._monitor_tick()
+        self.assertEqual([call.args[2] for call in tray.update.call_args_list],
+                         ["hdr", None, "hdr"])
+        self.assertTrue(tray.update.call_args_list[1].args[0].startswith("?"))
+
+    def test_known_hdr_recovers_after_another_thread_published_unknown(self):
+        tray = Mock()
+        agent = hdrosd.MonitorAgent(tray)
+        agent.snapshot = {"connected": True, "color": 0, "dimming": 3, "brightness": 42}
+        agent.next_refresh = float("inf")
+        agent._publish(True)
+        agent._publish(None)
+        with patch("hdrosd.read_hdr", return_value=True), \
+             patch("hdrosd.time.monotonic", return_value=10.0):
+            agent._monitor_tick()
+        self.assertEqual(tray.update.call_args.args[2], "hdr")
+
+    def test_refresh_exception_invalidates_remote_helper(self):
+        agent = hdrosd.MonitorAgent(FakeTray())
+        agent.deployed = True
+        with patch("hdrosd.collect_monitor_snapshot", side_effect=OSError("connection lost")), \
+             patch("hdrosd.read_hdr", return_value=None), patch("hdrosd.log"):
+            agent._refresh(0)
+        self.assertFalse(agent.deployed)
+        self.assertFalse(agent.snapshot["connected"])
+        self.assertEqual(agent.connection_failures, 1)
+
+    def test_shutdown_continues_when_child_wait_raises_oserror(self):
+        process = Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = OSError("process already gone")
+        with patch.object(hdrosd, "_SHUTTING_DOWN", False), \
+             patch.object(hdrosd, "_ADB_PROCESSES", {process}), \
+             patch("hdrosd.subprocess.run") as run:
+            hdrosd.stop_runtime()
+        run.assert_called_once()
+
+    def test_start_failure_still_stops_runtime_and_closes_tray(self):
+        tray = Mock()
+        tray._hotkeys = {1: 5, 2: -5}
+        agent = Mock()
+        agent.start.side_effect = RuntimeError("worker start failed")
+        with patch.object(hdrosd.sys, "platform", "win32"), \
+             patch.object(tray_icon, "WindowsTray", return_value=tray), \
+             patch("hdrosd.acquire_single_instance", return_value=True), \
+             patch("hdrosd.enable_kill_on_close_job"), patch("hdrosd.ensure_autostart"), \
+             patch("hdrosd.MonitorAgent", return_value=agent), \
+             patch("hdrosd.stop_runtime", side_effect=OSError("cleanup failure")):
+            with self.assertRaises(OSError):
+                hdrosd.tray_run()
+        agent.stop.assert_called_once()
+        tray.close.assert_called_once()
+
     def test_monitor_thread_recovers_after_unexpected_exception(self):
         agent = hdrosd.MonitorAgent(FakeTray())
         completed = threading.Event()
@@ -189,9 +251,38 @@ class ResilienceTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         tray._error_logger.assert_called_once()
 
+    def test_initial_tray_add_failure_keeps_process_and_schedules_retry(self):
+        user32, shell32, kernel32, gdi32 = Mock(), Mock(), Mock(), Mock()
+        user32.RegisterClassW.return_value = 1
+        user32.CreateWindowExW.return_value = 123
+        user32.RegisterWindowMessageW.return_value = 50000
+        user32.RegisterHotKey.return_value = 1
+        kernel32.GetModuleHandleW.return_value = 456
+        shell32.Shell_NotifyIconW.side_effect = (False, True)
+        libraries = {"user32": user32, "shell32": shell32,
+                     "kernel32": kernel32, "gdi32": gdi32}
+        with patch.object(tray_icon.sys, "platform", "win32"), \
+             patch.object(tray_icon.ctypes, "WinDLL", side_effect=lambda name, **kw: libraries[name], create=True), \
+             patch.object(tray_icon.WindowsTray, "_setup_api"), \
+             patch.object(tray_icon.WindowsTray, "_icon_layout_for_current_dpi", return_value=(24, 24, 20, 20)), \
+             patch.object(tray_icon.WindowsTray, "_create_text_icon", side_effect=(1, 2, 3)), \
+             patch.object(tray_icon, "_enable_per_monitor_dpi_awareness"):
+            tray = tray_icon.WindowsTray()
+            try:
+                self.assertFalse(tray._added)
+                user32.SetTimer.assert_called_with(123, tray_icon.TRAY_RETRY_TIMER, 2000, None)
+                tray._restore_tray_icon()
+                self.assertTrue(tray._added)
+                user32.KillTimer.assert_called_with(123, tray_icon.TRAY_RETRY_TIMER)
+            finally:
+                tray.close()
+                tray._tip_thread.join(1)
+            self.assertFalse(tray._tip_thread.is_alive())
+
     def test_explorer_readd_failure_is_retried(self):
         tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
         tray._lock = threading.RLock()
+        tray._notify_lock = threading.Lock()
         tray._closed, tray._added, tray._hwnd = False, False, 123
         tray._mode, tray._status = "sdr", "SDR  亮度:42"
         tray._icons = {"sdr": 1, "hdr": 2, "unknown": 3}
