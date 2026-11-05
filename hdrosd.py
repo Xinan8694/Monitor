@@ -575,30 +575,43 @@ class MonitorAgent:
         self.connection_failures = 0
         self.last_hdr = None
         self._brightness_lock = threading.Lock()
-        self._pending_brightness = None
+        self._pending_brightness_steps = 0
         self._brightness_due = 0.0
 
-    def request_brightness(self, value):
-        """Debounce slider input and apply the latest valid value on the monitor thread."""
-        if isinstance(value, bool) or not isinstance(value, int):
-            return False
-        if not BACKLIGHT_MIN <= value <= BACKLIGHT_MAX:
+    def request_brightness_step(self, delta):
+        """Queue an Alt+Arrow step; the current register is read before changing it."""
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-5, 5):
             return False
         with self._brightness_lock:
-            self._pending_brightness = value
-            self._brightness_due = time.monotonic() + 0.35
+            self._pending_brightness_steps += delta
+            self._brightness_due = time.monotonic() + 0.08
         return True
 
     def _apply_pending_brightness(self, now):
         with self._brightness_lock:
-            if self._pending_brightness is None or now < self._brightness_due:
+            delta = self._pending_brightness_steps
+            if not delta or now < self._brightness_due:
                 return
-            value = self._pending_brightness
-            self._pending_brightness = None
-        ok, self.deployed, actual = set_backlight(value, self.deployed)
+            self._pending_brightness_steps = 0
+        ok, actual = False, None
+        try:
+            snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+            self.snapshot = snapshot
+            current = snapshot.get("brightness")
+            if (isinstance(current, bool) or not isinstance(current, int)
+                    or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+                log("快捷键调节背光失败：读不到有效的当前背光值")
+            else:
+                value = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+                if value == current:
+                    ok, actual = True, current
+                else:
+                    ok, self.deployed, actual = set_backlight(value, self.deployed)
+        except Exception as exc:
+            log("快捷键调节背光失败：%s" % exc)
         self.snapshot["brightness"] = actual if actual is not None else None
         if not ok:
-            log("手动设置背光未确认：目标=%d，实际=%s" % (value, actual))
+            log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
         self._publish(read_hdr())
 
     def start(self):
@@ -611,13 +624,13 @@ class MonitorAgent:
     def _publish(self, hdr):
         snap = self.snapshot
         mode = "hdr" if hdr is True else "sdr" if hdr is False else None
-        mode_text = "HDR" if hdr is True else "SDR" if hdr is False else "?"
+        mode_text = "HDR" if hdr is True else "SDR" if hdr is False else "None"
         dimming = _DIMMING_LABELS.get(snap.get("dimming"), "?")
         brightness = snap.get("brightness")
         brightness_text = "?" if brightness is None else str(brightness)
         status = "%s  分区控光:%s  亮度:%s" % (mode_text, dimming, brightness_text)
         kind = "warn" if hdr is None or not snap.get("connected") else "ok"
-        self.tray.update(status, kind, mode, brightness)
+        self.tray.update(status, kind, mode)
 
 
     def _refresh(self, now):
@@ -682,7 +695,7 @@ class MonitorAgent:
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
     def _run(self):
-        self.tray.update("?  分区控光:?  亮度:?", "warn", None)
+        self.tray.update("None  分区控光:?  亮度:?", "warn", None)
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now >= self.next_refresh:
@@ -724,7 +737,9 @@ def tray_run():
         return 1
 
     agent = MonitorAgent(tray)
-    tray.set_brightness_callback(agent.request_brightness)
+    tray.set_brightness_step_callback(agent.request_brightness_step)
+    if len(tray._hotkeys) != 2:
+        log("Alt+方向键快捷键注册失败（可能与其他程序冲突）")
     agent.start()
     try:
         tray.run()
