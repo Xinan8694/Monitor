@@ -557,7 +557,7 @@ class MonitorAgent:
         dimming = _DIMMING_LABELS.get(snap.get("dimming"), "?")
         brightness = snap.get("brightness")
         brightness_text = "?" if brightness is None else str(brightness)
-        status = "%s，分区控光：%s，亮度：%s" % (mode_text, dimming, brightness_text)
+        status = "%s  分区控光:%s  亮度:%s" % (mode_text, dimming, brightness_text)
         kind = "warn" if hdr is None or not snap.get("connected") else "ok"
         self.tray.update(status, kind, mode)
 
@@ -624,7 +624,7 @@ class MonitorAgent:
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
     def _run(self):
-        self.tray.update("?，分区控光：?，亮度：?", "warn", None)
+        self.tray.update("?  分区控光:?  亮度:?", "warn", None)
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now >= self.next_refresh:

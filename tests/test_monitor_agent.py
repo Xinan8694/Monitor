@@ -41,15 +41,21 @@ class MonitorAgentTests(unittest.TestCase):
 
     def test_tooltip_contains_only_requested_fields(self):
         self.agent._publish(False)
-        self.assertEqual(self.tray.updates[-1][0], "SDR，分区控光：关，亮度：42")
+        self.assertEqual(self.tray.updates[-1][0], "SDR  分区控光:关  亮度:42")
         self.assertEqual(self.tray.updates[-1][2], "sdr")
         self.assertNotIn("同步", self.tray.updates[-1][0])
         self.assertNotIn("ADB", self.tray.updates[-1][0])
 
     def test_unknown_hdr_is_not_assumed_to_be_sdr(self):
         self.agent._publish(None)
-        self.assertEqual(self.tray.updates[-1][0], "?，分区控光：关，亮度：42")
+        self.assertEqual(self.tray.updates[-1][0], "?  分区控光:关  亮度:42")
         self.assertIsNone(self.tray.updates[-1][2])
+
+    def test_hdr_tooltip_shows_actual_local_dimming_and_backlight(self):
+        self.agent.snapshot.update(dimming=3, brightness=68)
+        self.agent._publish(True)
+        self.assertEqual(self.tray.updates[-1][0], "HDR  分区控光:高  亮度:68")
+        self.assertEqual(self.tray.updates[-1][2], "hdr")
 
     def test_backlight_register_is_batched_with_display_state(self):
         actual = {
