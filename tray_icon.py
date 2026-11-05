@@ -17,10 +17,30 @@ LRESULT = ctypes.c_ssize_t
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_ACTIVATE = 0x0006
 WM_APP_TRAY = 0x8001
+WM_APP_BRIGHTNESS_REFRESH = 0x8002
 WM_RBUTTONUP = 0x0205
 WM_CONTEXTMENU = 0x007B
 WM_LBUTTONDBLCLK = 0x0203
+WM_HSCROLL = 0x0114
+WM_COMMAND = 0x0111
+WM_USER = 0x0400
+
+WS_CHILD = 0x40000000
+WS_VISIBLE = 0x10000000
+WS_POPUP = 0x80000000
+WS_CAPTION = 0x00C00000
+WS_SYSMENU = 0x00080000
+WS_TABSTOP = 0x00010000
+WS_EX_TOOLWINDOW = 0x00000080
+
+TBM_GETPOS = WM_USER
+TBM_SETPOS = WM_USER + 5
+TBM_SETRANGE = WM_USER + 6
+TB_THUMBTRACK = 5
+SW_SHOWNORMAL = 5
+WA_INACTIVE = 0
 
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
@@ -29,13 +49,15 @@ NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
 
-MF_STRING = 0x00000000
-TPM_RETURNCMD = 0x00000100
-TPM_RIGHTBUTTON = 0x00000002
-
 CMD_CLOSE = 1001
+ID_BRIGHTNESS_LABEL = 2001
+ID_BRIGHTNESS_SLIDER = 2002
 ICON_SIZE = 32
+BRIGHTNESS_MIN = 1
+BRIGHTNESS_MAX = 100
 FONT_FACE = "Microsoft YaHei UI"
+FONT_SIZE = 30
+FONT_WEIGHT = 600
 ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
 BI_RGB = 0
@@ -105,6 +127,10 @@ class ICONINFO(ctypes.Structure):
                 ("hbmMask", HANDLE), ("hbmColor", HANDLE)]
 
 
+class INITCOMMONCONTROLSEX(ctypes.Structure):
+    _fields_ = [("dwSize", DWORD), ("dwICC", DWORD)]
+
+
 _WNDPROC = _CALL(LRESULT, HANDLE, UINT, WPARAM, LPARAM)
 
 
@@ -113,7 +139,7 @@ def glyph_for_mode(mode):
 
 
 class WindowsTray:
-    """White Microsoft YaHei UI S/H/? glyphs; context menu contains only Close."""
+    """White bold S/H/? glyphs and a native popup for backlight control."""
 
     def __init__(self):
         if sys.platform != "win32":
@@ -121,6 +147,12 @@ class WindowsTray:
         self._lock = threading.RLock()
         self._status = "?  分区控光:?  亮度:?"
         self._mode = None
+        self._brightness = None
+        self._brightness_callback = None
+        self._brightness_hwnd = None
+        self._brightness_label = None
+        self._brightness_slider = None
+        self._brightness_dragging = False
         self._added = False
         self._closed = False
         self._class_name = "MonitorHdrOsmTrayWindow"
@@ -128,7 +160,11 @@ class WindowsTray:
         self._shell32 = ctypes.WinDLL("shell32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self._comctl32 = ctypes.WinDLL("comctl32", use_last_error=True)
         self._setup_api()
+        controls = INITCOMMONCONTROLSEX(ctypes.sizeof(INITCOMMONCONTROLSEX), 0x00000004)
+        if not self._comctl32.InitCommonControlsEx(ctypes.byref(controls)):
+            raise ctypes.WinError(ctypes.get_last_error())
         self._icons = {}
         self._owned_icons = []
         for key, glyph in (("sdr", "S"), ("hdr", "H"), ("unknown", "?")):
@@ -146,6 +182,7 @@ class WindowsTray:
         wc.style = 0x0008  # CS_DBLCLKS
         wc.lpfnWndProc = ctypes.cast(self._wndproc, HANDLE)
         wc.hInstance = self._hinstance
+        wc.hbrBackground = self._user32.GetSysColorBrush(5)  # COLOR_WINDOW
         wc.lpszClassName = self._class_name
         atom = self._user32.RegisterClassW(ctypes.byref(wc))
         if not atom and ctypes.get_last_error() != 1410:
@@ -183,6 +220,24 @@ class WindowsTray:
         self._user32.CreateWindowExW.argtypes = [DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p,
             DWORD, INT, INT, INT, INT, P, P, P, P]
         self._user32.CreateWindowExW.restype = P
+        self._user32.ShowWindow.argtypes = [P, INT]
+        self._user32.ShowWindow.restype = ctypes.c_int
+        self._user32.UpdateWindow.argtypes = [P]
+        self._user32.UpdateWindow.restype = ctypes.c_int
+        self._user32.SetFocus.argtypes = [P]
+        self._user32.SetFocus.restype = P
+        self._user32.GetSystemMetrics.argtypes = [INT]
+        self._user32.GetSystemMetrics.restype = INT
+        self._user32.GetSysColorBrush.argtypes = [INT]
+        self._user32.GetSysColorBrush.restype = P
+        self._user32.EnableWindow.argtypes = [P, ctypes.c_int]
+        self._user32.EnableWindow.restype = ctypes.c_int
+        self._user32.SetWindowTextW.argtypes = [P, ctypes.c_wchar_p]
+        self._user32.SetWindowTextW.restype = ctypes.c_int
+        self._user32.SendMessageW.argtypes = [P, UINT, WPARAM, LPARAM]
+        self._user32.SendMessageW.restype = LPARAM
+        self._comctl32.InitCommonControlsEx.argtypes = [ctypes.POINTER(INITCOMMONCONTROLSEX)]
+        self._comctl32.InitCommonControlsEx.restype = ctypes.c_int
         self._user32.DefWindowProcW.argtypes = [P, UINT, WPARAM, LPARAM]
         self._user32.DefWindowProcW.restype = LRESULT
         self._user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), P, UINT, UINT]
@@ -193,18 +248,12 @@ class WindowsTray:
         self._user32.DispatchMessageW.restype = LRESULT
         self._user32.PostQuitMessage.argtypes = [INT]
         self._user32.PostQuitMessage.restype = None
-        self._user32.CreatePopupMenu.argtypes = []
-        self._user32.CreatePopupMenu.restype = P
-        self._user32.AppendMenuW.argtypes = [P, UINT, WPARAM, ctypes.c_wchar_p]
-        self._user32.AppendMenuW.restype = ctypes.c_int
+        self._user32.PostMessageW.argtypes = [P, UINT, WPARAM, LPARAM]
+        self._user32.PostMessageW.restype = ctypes.c_int
         self._user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
         self._user32.GetCursorPos.restype = ctypes.c_int
         self._user32.SetForegroundWindow.argtypes = [P]
         self._user32.SetForegroundWindow.restype = ctypes.c_int
-        self._user32.TrackPopupMenu.argtypes = [P, UINT, INT, INT, INT, P, P]
-        self._user32.TrackPopupMenu.restype = UINT
-        self._user32.DestroyMenu.argtypes = [P]
-        self._user32.DestroyMenu.restype = ctypes.c_int
         self._user32.DestroyWindow.argtypes = [P]
         self._user32.DestroyWindow.restype = ctypes.c_int
         self._user32.DestroyIcon.argtypes = [P]
@@ -265,7 +314,7 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font = self._gdi32.CreateFontW(
-                -25, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                -FONT_SIZE, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                 ANTIALIASED_QUALITY, 0, FONT_FACE,
             )
             if not font:
@@ -322,52 +371,146 @@ class WindowsTray:
         self._nid.hIcon = self._icons[self._icon_key()]
         self._nid.szTip = self._status[:127]
 
-    def update(self, status, kind="warn", mode=None):
+    def set_brightness_callback(self, callback):
+        self._brightness_callback = callback
+
+    def _sync_brightness_controls(self, force=False):
+        if not self._brightness_slider or not self._brightness_label:
+            return
+        value = self._brightness
+        available = isinstance(value, int) and BRIGHTNESS_MIN <= value <= BRIGHTNESS_MAX
+        self._user32.EnableWindow(self._brightness_slider, available)
+        self._user32.SetWindowTextW(
+            self._brightness_label,
+            "背光亮度: %s (1-100)" % (value if available else "--")
+        )
+        if available and (force or not self._brightness_dragging):
+            self._user32.SendMessageW(self._brightness_slider, TBM_SETPOS, 1, value)
+
+    def _show_brightness(self):
+        if self._brightness_hwnd:
+            self._user32.ShowWindow(self._brightness_hwnd, SW_SHOWNORMAL)
+            self._user32.SetForegroundWindow(self._brightness_hwnd)
+            self._sync_brightness_controls(force=True)
+            return
+        point = POINT()
+        self._user32.GetCursorPos(ctypes.byref(point))
+        width, height = 290, 150
+        screen_width = self._user32.GetSystemMetrics(0)
+        screen_height = self._user32.GetSystemMetrics(1)
+        x = max(0, min(point.x, max(0, screen_width - width)))
+        y = max(0, min(point.y, max(0, screen_height - height)))
+        self._brightness_hwnd = self._user32.CreateWindowExW(
+            WS_EX_TOOLWINDOW, self._class_name, "显示器亮度",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            x, y, width, height, self._hwnd, None, self._hinstance, None,
+        )
+        if not self._brightness_hwnd:
+            self._brightness_hwnd = None
+            return
+        self._brightness_label = self._user32.CreateWindowExW(
+            0, "STATIC", "背光亮度: -- (1-100)", WS_CHILD | WS_VISIBLE,
+            14, 10, 250, 22, self._brightness_hwnd,
+            ctypes.c_void_p(ID_BRIGHTNESS_LABEL), self._hinstance, None,
+        )
+        self._brightness_slider = self._user32.CreateWindowExW(
+            0, "msctls_trackbar32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            12, 36, 260, 38, self._brightness_hwnd,
+            ctypes.c_void_p(ID_BRIGHTNESS_SLIDER), self._hinstance, None,
+        )
+        close_button = self._user32.CreateWindowExW(
+            0, "BUTTON", "关闭程序", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            184, 82, 86, 26, self._brightness_hwnd,
+            ctypes.c_void_p(CMD_CLOSE), self._hinstance, None,
+        )
+        if not self._brightness_label or not self._brightness_slider or not close_button:
+            self._user32.DestroyWindow(self._brightness_hwnd)
+            self._brightness_hwnd = None
+            self._brightness_label = None
+            self._brightness_slider = None
+            return
+        track_range = (BRIGHTNESS_MAX << 16) | BRIGHTNESS_MIN
+        self._user32.SendMessageW(self._brightness_slider, TBM_SETRANGE, 1, track_range)
+        self._sync_brightness_controls(force=True)
+        self._user32.ShowWindow(self._brightness_hwnd, SW_SHOWNORMAL)
+        self._user32.UpdateWindow(self._brightness_hwnd)
+        self._user32.SetForegroundWindow(self._brightness_hwnd)
+        self._user32.SetFocus(self._brightness_slider)
+
+    def _on_brightness_scroll(self, code):
+        if not self._brightness_slider:
+            return
+        value = int(self._user32.SendMessageW(self._brightness_slider, TBM_GETPOS, 0, 0))
+        value = max(BRIGHTNESS_MIN, min(BRIGHTNESS_MAX, value))
+        self._user32.SetWindowTextW(
+            self._brightness_label, "背光亮度: %d (1-100)" % value
+        )
+        if code == TB_THUMBTRACK:
+            self._brightness_dragging = True
+            return
+        if code != TB_THUMBTRACK:
+            self._brightness_dragging = False
+            if self._brightness_callback:
+                self._brightness_callback(value)
+
+    def update(self, status, kind="warn", mode=None, brightness=None):
         with self._lock:
             if self._closed:
                 return
             status = str(status).replace("\n", " ")[:127]
             changed = status != self._status or mode != self._mode
-            self._status, self._mode = status, mode
-            if not changed or not self._added:
-                return
-            self._apply_icon_and_tip()
-            self._nid.uFlags = NIF_ICON | NIF_TIP
-            self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
-            self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-
-    def _show_menu(self):
-        menu = self._user32.CreatePopupMenu()
-        if not menu:
-            return
-        self._user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE, "关闭")
-        point = POINT()
-        self._user32.GetCursorPos(ctypes.byref(point))
-        self._user32.SetForegroundWindow(self._hwnd)
-        command = self._user32.TrackPopupMenu(
-            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self._hwnd, None
-        )
-        self._user32.DestroyMenu(menu)
-        if command == CMD_CLOSE:
-            self._user32.PostQuitMessage(0)
+            brightness_changed = brightness != self._brightness
+            self._status, self._mode, self._brightness = status, mode, brightness
+            if changed and self._added:
+                self._apply_icon_and_tip()
+                self._nid.uFlags = NIF_ICON | NIF_TIP
+                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
+                self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            if brightness_changed and self._brightness_hwnd:
+                self._user32.PostMessageW(
+                    self._brightness_hwnd, WM_APP_BRIGHTNESS_REFRESH, 0, 0
+                )
 
     def _window_proc(self, hwnd, message, wparam, lparam):
-        if self._taskbar_created and message == self._taskbar_created:
+        if (hwnd == self._hwnd and self._taskbar_created
+                and message == self._taskbar_created):
             if self._added:
                 self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
             self._apply_icon_and_tip()
             self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
             self._added = bool(self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)))
             return 0
-        if message == WM_APP_TRAY:
+        if hwnd == self._hwnd and message == WM_APP_TRAY:
             event = lparam & 0xFFFF
             if event in (WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK):
-                self._show_menu()
+                self._show_brightness()
             return 0
-        if message == WM_CLOSE:
+        if hwnd == self._brightness_hwnd:
+            if message == WM_APP_BRIGHTNESS_REFRESH:
+                self._sync_brightness_controls()
+                return 0
+            if message == WM_HSCROLL and lparam == self._brightness_slider:
+                self._on_brightness_scroll(wparam & 0xFFFF)
+                return 0
+            if message == WM_COMMAND and (wparam & 0xFFFF) == CMD_CLOSE:
+                self._user32.PostQuitMessage(0)
+                return 0
+            if message == WM_CLOSE:
+                self._user32.DestroyWindow(hwnd)
+                return 0
+            if message == WM_DESTROY:
+                self._brightness_hwnd = None
+                self._brightness_label = None
+                self._brightness_slider = None
+                self._brightness_dragging = False
+                return 0
+            if message == WM_ACTIVATE and (wparam & 0xFFFF) == WA_INACTIVE:
+                self._user32.DestroyWindow(hwnd)
+                return 0
+        if hwnd == self._hwnd and message == WM_CLOSE:
             self._user32.DestroyWindow(hwnd)
             return 0
-        if message == WM_DESTROY:
+        if hwnd == self._hwnd and message == WM_DESTROY:
             if self._added:
                 self._shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
                 self._added = False
@@ -389,6 +532,9 @@ class WindowsTray:
             if self._closed:
                 return
             self._closed = True
+        if self._brightness_hwnd:
+            self._user32.DestroyWindow(self._brightness_hwnd)
+            self._brightness_hwnd = None
         if self._hwnd:
             self._user32.DestroyWindow(self._hwnd)
             self._hwnd = None

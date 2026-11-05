@@ -8,8 +8,8 @@ class FakeTray:
     def __init__(self):
         self.updates = []
 
-    def update(self, status, kind="warn", mode=None):
-        self.updates.append((status, kind, mode))
+    def update(self, status, kind="warn", mode=None, brightness=None):
+        self.updates.append((status, kind, mode, brightness))
 
 
 class MonitorAgentTests(unittest.TestCase):
@@ -56,6 +56,59 @@ class MonitorAgentTests(unittest.TestCase):
         self.agent._publish(True)
         self.assertEqual(self.tray.updates[-1][0], "HDR  分区控光:高  亮度:68")
         self.assertEqual(self.tray.updates[-1][2], "hdr")
+
+    def test_brightness_requests_debounce_and_apply_only_latest_slider_value(self):
+        self.assertTrue(self.agent.request_brightness(61))
+        self.assertTrue(self.agent.request_brightness(74))
+        due = self.agent._brightness_due
+        with patch("hdrosd.set_backlight", return_value=(True, True, 74)) as set_backlight, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(due - 0.01)
+            set_backlight.assert_not_called()
+            self.agent._apply_pending_brightness(due + 0.01)
+        set_backlight.assert_called_once_with(74, False)
+        self.assertEqual(self.agent.snapshot["brightness"], 74)
+        self.assertEqual(self.tray.updates[-1][3], 74)
+
+    def test_brightness_slider_rejects_values_outside_supported_range(self):
+        self.assertFalse(self.agent.request_brightness(0))
+        self.assertFalse(self.agent.request_brightness(101))
+        self.assertIsNone(self.agent._pending_brightness)
+        self.assertTrue(self.agent.request_brightness(1))
+        self.assertTrue(self.agent.request_brightness(100))
+
+    def test_backlight_write_changes_only_actual_backlight_register(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.deploy_jar", return_value=True), \
+             patch("hdrosd.shell", return_value="") as shell, \
+             patch("hdrosd.read_mtk_value", return_value=44) as read_value, \
+             patch("hdrosd.log"):
+            ok, deployed, actual = hdrosd.set_backlight(44, False)
+        self.assertTrue(ok)
+        self.assertTrue(deployed)
+        self.assertEqual(actual, 44)
+        shell.assert_called_once_with(hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, 44), timeout=10)
+        read_value.assert_called_once_with(hdrosd._REGISTER_BACKLIGHT)
+        self.assertNotIn("g_video__brightness", hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, 44))
+
+    def test_backlight_writer_reports_actual_value_when_readback_mismatches(self):
+        with patch("hdrosd.connect", return_value=True), \
+             patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.deploy_jar", return_value=True), \
+             patch("hdrosd.shell", return_value=""), \
+             patch("hdrosd.read_mtk_value", return_value=43), \
+             patch("hdrosd.log"):
+            ok, deployed, actual = hdrosd.set_backlight(44, False)
+        self.assertFalse(ok)
+        self.assertTrue(deployed)
+        self.assertEqual(actual, 43)
+
+    def test_backlight_writer_rejects_zero_without_connecting(self):
+        with patch("hdrosd.connect") as connect, patch("hdrosd.log"):
+            result = hdrosd.set_backlight(0, False)
+        self.assertEqual(result, (False, False, None))
+        connect.assert_not_called()
 
     def test_backlight_register_is_batched_with_display_state(self):
         actual = {
