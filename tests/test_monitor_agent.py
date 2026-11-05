@@ -8,8 +8,8 @@ class FakeTray:
     def __init__(self):
         self.updates = []
 
-    def update(self, status, kind="warn", mode=None, brightness=None):
-        self.updates.append((status, kind, mode, brightness))
+    def update(self, status, kind="warn", mode=None):
+        self.updates.append((status, kind, mode))
 
 
 class MonitorAgentTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class MonitorAgentTests(unittest.TestCase):
 
     def test_unknown_hdr_is_not_assumed_to_be_sdr(self):
         self.agent._publish(None)
-        self.assertEqual(self.tray.updates[-1][0], "?  分区控光:关  亮度:42")
+        self.assertEqual(self.tray.updates[-1][0], "None  分区控光:关  亮度:42")
         self.assertIsNone(self.tray.updates[-1][2])
 
     def test_hdr_tooltip_shows_actual_local_dimming_and_backlight(self):
@@ -57,25 +57,73 @@ class MonitorAgentTests(unittest.TestCase):
         self.assertEqual(self.tray.updates[-1][0], "HDR  分区控光:高  亮度:68")
         self.assertEqual(self.tray.updates[-1][2], "hdr")
 
-    def test_brightness_requests_debounce_and_apply_only_latest_slider_value(self):
-        self.assertTrue(self.agent.request_brightness(61))
-        self.assertTrue(self.agent.request_brightness(74))
+    def test_alt_arrow_steps_debounce_and_apply_from_fresh_register_value(self):
+        self.assertTrue(self.agent.request_brightness_step(5))
+        self.assertTrue(self.agent.request_brightness_step(5))
+        self.assertTrue(self.agent.request_brightness_step(-5))
+        self.assertEqual(self.agent._pending_brightness_steps, 5)
         due = self.agent._brightness_due
-        with patch("hdrosd.set_backlight", return_value=(True, True, 74)) as set_backlight, \
+        snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+        with patch("hdrosd.collect_monitor_snapshot", return_value=(snapshot, True)) as collect, \
+             patch("hdrosd.set_backlight", return_value=(True, True, 47)) as set_backlight, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(due - 0.01)
-            set_backlight.assert_not_called()
+            collect.assert_not_called()
             self.agent._apply_pending_brightness(due + 0.01)
-        set_backlight.assert_called_once_with(74, False)
-        self.assertEqual(self.agent.snapshot["brightness"], 74)
-        self.assertEqual(self.tray.updates[-1][3], 74)
+        collect.assert_called_once_with(False)
+        set_backlight.assert_called_once_with(47, True)
+        self.assertEqual(self.agent.snapshot["brightness"], 47)
 
-    def test_brightness_slider_rejects_values_outside_supported_range(self):
-        self.assertFalse(self.agent.request_brightness(0))
-        self.assertFalse(self.agent.request_brightness(101))
-        self.assertIsNone(self.agent._pending_brightness)
-        self.assertTrue(self.agent.request_brightness(1))
-        self.assertTrue(self.agent.request_brightness(100))
+    def test_alt_arrow_needs_valid_actual_read_and_stays_in_range(self):
+        self.assertFalse(self.agent.request_brightness_step(1))
+        self.assertFalse(self.agent.request_brightness_step(5.0))
+        self.assertTrue(self.agent.request_brightness_step(5))
+        due = self.agent._brightness_due
+        with patch("hdrosd.collect_monitor_snapshot", return_value=(
+                 {"connected": True, "color": 3, "dimming": 0, "brightness": None}, True
+             )), patch("hdrosd.set_backlight") as set_backlight, \
+             patch("hdrosd.read_hdr", return_value=False), patch("hdrosd.log"):
+            self.agent._apply_pending_brightness(due + 1)
+        set_backlight.assert_not_called()
+        self.assertIsNone(self.agent.snapshot["brightness"])
+
+        for current, delta, expected in ((1, -5, 1), (100, 5, 100), (100, -5, 95)):
+            self.agent.request_brightness_step(delta)
+            due = self.agent._brightness_due
+            values = {"connected": True, "color": 3, "dimming": 0, "brightness": current}
+            with patch("hdrosd.collect_monitor_snapshot", return_value=(values, True)), \
+                 patch("hdrosd.set_backlight", return_value=(True, True, expected)) as set_backlight, \
+                 patch("hdrosd.read_hdr", return_value=False), patch("hdrosd.log"):
+                self.agent._apply_pending_brightness(due + 1)
+            if expected == current:
+                set_backlight.assert_not_called()
+            else:
+                set_backlight.assert_called_once_with(expected, True)
+            self.assertEqual(self.agent.snapshot["brightness"], expected)
+
+    def test_hotkey_steps_during_a_register_write_are_not_lost(self):
+        self.agent.request_brightness_step(5)
+        due = self.agent._brightness_due
+        snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+
+        def write_with_another_keypress(value, deployed):
+            self.assertEqual(value, 47)
+            self.assertTrue(self.agent.request_brightness_step(5))
+            return True, True, 47
+
+        with patch("hdrosd.collect_monitor_snapshot", return_value=(snapshot, True)), \
+             patch("hdrosd.set_backlight", side_effect=write_with_another_keypress) as write, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(due + 1)
+        self.assertEqual(self.agent._pending_brightness_steps, 5)
+        next_snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 47}
+        with patch("hdrosd.collect_monitor_snapshot", return_value=(next_snapshot, True)), \
+             patch("hdrosd.set_backlight", return_value=(True, True, 52)) as next_write, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        write.assert_called_once_with(47, True)
+        next_write.assert_called_once_with(52, True)
+        self.assertEqual(self.agent.snapshot["brightness"], 52)
 
     def test_backlight_write_changes_only_actual_backlight_register(self):
         with patch("hdrosd.connect", return_value=True), \
