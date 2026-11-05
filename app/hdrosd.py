@@ -11,11 +11,16 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+# Keep extracted application folders free of Python bytecode caches.
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 
 # ── 配置 ──────────────────────────────────────────────────────────
 MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
-ADB = os.path.join(HERE, "adb.exe") if os.path.isfile(os.path.join(HERE, "adb.exe")) else "adb"
+ADB = next((path for path in (os.path.join(ROOT, "adb.exe"), os.path.join(HERE, "adb.exe"))
+            if os.path.isfile(path)), "adb")
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
@@ -415,7 +420,7 @@ def _startup_command():
         pythonw = os.path.join(os.path.dirname(executable), "pythonw.exe")
         if os.path.isfile(pythonw):
             executable = pythonw
-    return '"%s" "%s"' % (executable, os.path.abspath(__file__))
+    return '"%s" -B "%s"' % (executable, os.path.abspath(__file__))
 
 
 def ensure_autostart():

@@ -1,0 +1,4 @@
+# Keep development and Git metadata out of GitHub's downloadable source ZIP.
+.gitattributes export-ignore
+.gitignore export-ignore
+tests export-ignore
