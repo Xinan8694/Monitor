@@ -376,9 +376,8 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
-            # Try the natural face first, then one pixel less average width.
-            # This allows a slightly larger size without the heavy squeezing
-            # of the earlier fixed-width font. Never draw a label that overflows.
+            # Prefer natural width, then try up to two pixels less average width.
+            # Measure each candidate to avoid clipping at the icon edges.
             for size in range(font_size, 5, -1):
                 candidate = self._gdi32.CreateFontW(
                     -size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -402,28 +401,35 @@ class WindowsTray:
                 if not measured:
                     return None
                 if can_condense:
-                    candidate = self._gdi32.CreateFontW(
-                        -size, metrics.tmAveCharWidth - 1, 0, 0, FONT_WEIGHT, 0, 0, 0,
-                        DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE,
-                    )
-                    if not candidate:
-                        return None
-                    previous = self._gdi32.SelectObject(dc, candidate)
-                    measured = self._gdi32.GetTextExtentPoint32W(
-                        dc, glyph, len(glyph), ctypes.byref(extent)
-                    )
-                    if measured and extent.cx <= width and extent.cy <= height:
-                        font, old_font = candidate, previous
+                    for reduction in (1, 2):
+                        if metrics.tmAveCharWidth <= reduction:
+                            break
+                        candidate = self._gdi32.CreateFontW(
+                            -size, metrics.tmAveCharWidth - reduction, 0, 0, FONT_WEIGHT,
+                            0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE,
+                        )
+                        if not candidate:
+                            return None
+                        previous = self._gdi32.SelectObject(dc, candidate)
+                        measured = self._gdi32.GetTextExtentPoint32W(
+                            dc, glyph, len(glyph), ctypes.byref(extent)
+                        )
+                        if measured and extent.cx <= width and extent.cy <= height:
+                            font, old_font = candidate, previous
+                            break
+                        self._gdi32.SelectObject(dc, previous)
+                        self._gdi32.DeleteObject(candidate)
+                        if not measured:
+                            return None
+                    if font:
                         break
-                    self._gdi32.SelectObject(dc, previous)
-                    self._gdi32.DeleteObject(candidate)
-                    if not measured:
-                        return None
             if not font:
                 return None
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
             self._gdi32.SetTextColor(dc, color_ref)
-            rect = RECT(0, 0, width, height)
+            # Move the visual center slightly up at high DPI.
+            offset = max(1, round(height / 24))
+            rect = RECT(0, -offset, width, height - offset)
             flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
             self._user32.DrawTextW(dc, glyph, len(glyph), ctypes.byref(rect), flags)
 
