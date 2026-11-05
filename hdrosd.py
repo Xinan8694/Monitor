@@ -624,7 +624,7 @@ class MonitorAgent:
     def _publish(self, hdr):
         snap = self.snapshot
         mode = "hdr" if hdr is True else "sdr" if hdr is False else None
-        mode_text = "HDR" if hdr is True else "SDR" if hdr is False else "None"
+        mode_text = "HDR" if hdr is True else "SDR" if hdr is False else "?"
         dimming = _DIMMING_LABELS.get(snap.get("dimming"), "?")
         brightness = snap.get("brightness")
         brightness_text = "?" if brightness is None else str(brightness)
@@ -695,7 +695,7 @@ class MonitorAgent:
         self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
 
     def _run(self):
-        self.tray.update("None  分区控光:?  亮度:?", "warn", None)
+        self.tray.update("?  分区控光:?  亮度:?", "warn", None)
         while not self.stop_event.is_set():
             now = time.monotonic()
             if now >= self.next_refresh:

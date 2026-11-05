@@ -43,7 +43,7 @@ HOTKEY_STEP = 5
 ICON_SIZE = 32
 FONT_FACE = "Segoe UI"
 FONT_SIZE = 14
-UNKNOWN_FONT_SIZE = 11
+UNKNOWN_FONT_SIZE = 22
 FONT_WEIGHT = 400
 ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
@@ -118,7 +118,7 @@ _WNDPROC = _CALL(LRESULT, HANDLE, UINT, WPARAM, LPARAM)
 
 
 def glyph_for_mode(mode):
-    return {"sdr": "SDR", "hdr": "HDR"}.get(mode, "None")
+    return {"sdr": "SDR", "hdr": "HDR"}.get(mode, "?")
 
 
 class WindowsTray:
@@ -128,7 +128,7 @@ class WindowsTray:
         if sys.platform != "win32":
             raise OSError("Windows notification area is only available on Windows")
         self._lock = threading.RLock()
-        self._status = "None  分区控光:?  亮度:?"
+        self._status = "?  分区控光:?  亮度:?"
         self._mode = None
         self._brightness_step_callback = None
         self._hotkeys = {}
@@ -142,7 +142,7 @@ class WindowsTray:
         self._setup_api()
         self._icons = {}
         self._owned_icons = []
-        for key, glyph in (("sdr", "SDR"), ("hdr", "HDR"), ("unknown", "None")):
+        for key, glyph in (("sdr", "SDR"), ("hdr", "HDR"), ("unknown", "?")):
             icon = self._create_text_icon(glyph)
             if not icon:
                 self._destroy_icons()
@@ -285,7 +285,7 @@ class WindowsTray:
             ctypes.memset(bits, 0, ICON_SIZE * ICON_SIZE * 4)
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
-            font_size = UNKNOWN_FONT_SIZE if glyph == "None" else FONT_SIZE
+            font_size = UNKNOWN_FONT_SIZE if glyph == "?" else FONT_SIZE
             font = self._gdi32.CreateFontW(
                 -font_size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                 ANTIALIASED_QUALITY, 0, FONT_FACE,
@@ -343,6 +343,20 @@ class WindowsTray:
     def _apply_icon_and_tip(self):
         self._nid.hIcon = self._icons[self._icon_key()]
         self._nid.szTip = self._status[:127]
+
+    def update(self, status, kind="warn", mode=None):
+        """Update the tray tooltip and SDR/HDR icon after each state observation."""
+        with self._lock:
+            if self._closed:
+                return
+            status = str(status).replace("\n", " ")[:127]
+            changed = status != self._status or mode != self._mode
+            self._status, self._mode = status, mode
+            if changed and self._added:
+                self._apply_icon_and_tip()
+                self._nid.uFlags = NIF_ICON | NIF_TIP
+                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
+                self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
 
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback

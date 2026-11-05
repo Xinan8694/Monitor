@@ -48,7 +48,7 @@ class MonitorAgentTests(unittest.TestCase):
 
     def test_unknown_hdr_is_not_assumed_to_be_sdr(self):
         self.agent._publish(None)
-        self.assertEqual(self.tray.updates[-1][0], "None  分区控光:关  亮度:42")
+        self.assertEqual(self.tray.updates[-1][0], "?  分区控光:关  亮度:42")
         self.assertIsNone(self.tray.updates[-1][2])
 
     def test_hdr_tooltip_shows_actual_local_dimming_and_backlight(self):
