@@ -44,8 +44,6 @@ SM_CXSMICON = 49
 SM_CYSMICON = 50
 FONT_FACE = "Segoe UI"
 FONT_SIZE_SCALE = 0.85
-# Three letters must fit the square notification icon; use a condensed font.
-FONT_AVERAGE_WIDTH_SCALE = 0.30
 FONT_WEIGHT = 400
 ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
@@ -60,6 +58,10 @@ DT_NOPREFIX = 0x00000800
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", INT), ("y", INT)]
+
+
+class SIZE(ctypes.Structure):
+    _fields_ = [("cx", LONG), ("cy", LONG)]
 
 
 class RECT(ctypes.Structure):
@@ -309,6 +311,9 @@ class WindowsTray:
         self._gdi32.CreateFontW.argtypes = [INT, INT, INT, INT, INT, DWORD, DWORD, DWORD,
             DWORD, DWORD, DWORD, DWORD, DWORD, ctypes.c_wchar_p]
         self._gdi32.CreateFontW.restype = P
+        self._gdi32.GetTextExtentPoint32W.argtypes = [P, ctypes.c_wchar_p, INT,
+                                                     ctypes.POINTER(SIZE)]
+        self._gdi32.GetTextExtentPoint32W.restype = ctypes.c_int
 
     def _icon_layout_for_current_dpi(self):
         dpi = 96
@@ -358,14 +363,30 @@ class WindowsTray:
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
             font_size = self._unknown_font_size if glyph == "?" else self._font_size
-            font = self._gdi32.CreateFontW(
-                -font_size, (0 if glyph == "?" else max(1, round(width * FONT_AVERAGE_WIDTH_SCALE))),
-                0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                ANTIALIASED_QUALITY, 0, FONT_FACE,
-            )
+            # A tray icon has a square canvas, unlike Explorer's wider ENG
+            # indicator. Keep the font's natural proportions and reduce its
+            # size only as needed to fit all three letters.
+            for size in range(font_size, 5, -1):
+                candidate = self._gdi32.CreateFontW(
+                    -size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                    ANTIALIASED_QUALITY, 0, FONT_FACE,
+                )
+                if not candidate:
+                    return None
+                previous = self._gdi32.SelectObject(dc, candidate)
+                extent = SIZE()
+                measured = self._gdi32.GetTextExtentPoint32W(
+                    dc, glyph, len(glyph), ctypes.byref(extent)
+                )
+                if measured and extent.cx <= width and extent.cy <= height:
+                    font, old_font = candidate, previous
+                    break
+                self._gdi32.SelectObject(dc, previous)
+                self._gdi32.DeleteObject(candidate)
+                if not measured:
+                    return None
             if not font:
                 return None
-            old_font = self._gdi32.SelectObject(dc, font)
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
             self._gdi32.SetTextColor(dc, color_ref)
             rect = RECT(0, 0, width, height)

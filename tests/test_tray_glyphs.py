@@ -16,7 +16,6 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual(tray_icon.FONT_FACE, "Segoe UI")
         self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
         self.assertEqual(tray_icon.FONT_SIZE_SCALE, 0.85)
-        self.assertEqual(tray_icon.FONT_AVERAGE_WIDTH_SCALE, 0.30)
         self.assertEqual(tray_icon.FONT_WEIGHT, 400)
         self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (16, 16, 14, 14))
         self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 20, 20))
