@@ -577,10 +577,46 @@ def set_backlight(value, deployed):
     return True, deployed, actual
 
 
+class BrightnessPlan:
+    """Compact, ordered composition of clamped key presses for any starting value."""
+    def __init__(self):
+        self.offset = 0
+        self.low = BACKLIGHT_MIN
+        self.high = BACKLIGHT_MAX
+        self.count = 0
+
+    def __bool__(self):
+        return self.count > 0
+
+    def apply(self, value):
+        return max(self.low, min(self.high, value + self.offset))
+
+    def add(self, delta):
+        self.offset += delta
+        self.low = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, self.low + delta))
+        self.high = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, self.high + delta))
+        # Once constant, offsets outside this range do not affect the result.
+        self.offset = max(BACKLIGHT_MIN - BACKLIGHT_MAX,
+                          min(BACKLIGHT_MAX - BACKLIGHT_MIN, self.offset))
+        self.count += 1
+
+    def extend(self, other):
+        if not other:
+            return
+        self.low, self.high = other.apply(self.low), other.apply(self.high)
+        self.offset = max(BACKLIGHT_MIN - BACKLIGHT_MAX,
+                          min(BACKLIGHT_MAX - BACKLIGHT_MIN, self.offset + other.offset))
+        self.count += other.count
+
+    def __repr__(self):
+        return "BrightnessPlan(count=%d, offset=%d, range=%d..%d)" % (
+            self.count, self.offset, self.low, self.high)
+
+
 def step_backlight(delta, deployed, known_connected=False, current=None):
     """Use a confirmed snapshot when available; always verify the resulting write."""
-    if (isinstance(delta, bool) or not isinstance(delta, int) or not delta
-            or delta % 5):
+    if not ((isinstance(delta, BrightnessPlan) and delta) or
+            (not isinstance(delta, bool) and isinstance(delta, int) and delta and not delta % 5)):
         log("拒绝无效的背光步进：%r" % (delta,))
         return False, deployed, None
     if not known_connected and not connect():
@@ -605,7 +641,8 @@ def step_backlight(delta, deployed, known_connected=False, current=None):
             or not BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
         log("快捷键调节背光失败：读不到有效的当前背光值")
         return False, deployed, None
-    target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+    target = (delta.apply(current) if isinstance(delta, BrightnessPlan) else
+              max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta)))
     if target == current:
         return True, deployed, current
 
@@ -645,7 +682,7 @@ class MonitorAgent:
         self._brightness_lock = threading.Lock()
         self._brightness_condition = threading.Condition(self._brightness_lock)
         self._device_io_lock = threading.RLock()
-        self._pending_brightness_steps = 0
+        self._pending_brightness_plan = BrightnessPlan()
         self._brightness_due = 0.0
         self._brightness_thread = None
         self._brightness_target = None
@@ -658,9 +695,9 @@ class MonitorAgent:
         if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-5, 5):
             return False
         with self._brightness_condition:
-            if not self._pending_brightness_steps:
+            if not self._pending_brightness_plan:
                 self._brightness_queued_at = time.monotonic()
-            self._pending_brightness_steps += delta
+            self._pending_brightness_plan.add(delta)
             self._brightness_due = time.monotonic()
             current = self._brightness_target
             if current is None and self.snapshot.get("connected"):
@@ -670,14 +707,6 @@ class MonitorAgent:
                 self._brightness_target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
                 self._show_brightness_hud(self._brightness_target, "target")
                 self._brightness_hud_shown = True
-            if not self._pending_brightness_steps and not self._brightness_inflight:
-                # Opposite queued steps cancelled before any device write.
-                self._brightness_target = None
-                self._brightness_hud_shown = False
-                actual = self.snapshot.get("brightness")
-                if (not isinstance(actual, bool) and isinstance(actual, int)
-                        and BACKLIGHT_MIN <= actual <= BACKLIGHT_MAX):
-                    self._show_brightness_hud(actual, "confirmed_silent")
             self._brightness_condition.notify()
         return True
 
@@ -691,10 +720,10 @@ class MonitorAgent:
 
     def _apply_pending_brightness(self, now):
         with self._brightness_lock:
-            delta = self._pending_brightness_steps
+            delta = self._pending_brightness_plan
             if not delta or now < self._brightness_due:
                 return
-            self._pending_brightness_steps = 0
+            self._pending_brightness_plan = BrightnessPlan()
             self._brightness_inflight = True
             queued_at = self._brightness_queued_at
             self._brightness_queued_at = None
@@ -707,8 +736,8 @@ class MonitorAgent:
                 lock_wait = time.monotonic() - started
                 # Coalesce keys that arrived while background device I/O held the lock.
                 with self._brightness_lock:
-                    delta += self._pending_brightness_steps
-                    self._pending_brightness_steps = 0
+                    delta.extend(self._pending_brightness_plan)
+                    self._pending_brightness_plan = BrightnessPlan()
                     self._brightness_queued_at = None
                 if delta:
                     ok, self.deployed, actual = step_backlight(
@@ -725,11 +754,11 @@ class MonitorAgent:
             log("快捷键调节背光失败：%s" % exc)
         log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))
         if not ok:
-            log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
+            log("手动设置背光未确认：步进=%r，实际=%s" % (delta, actual))
         # Do not let an older completion replace a newer requested target.
         with self._brightness_lock:
             self._brightness_inflight = False
-            if not self._pending_brightness_steps:
+            if not self._pending_brightness_plan:
                 self._brightness_target = None
                 state = ("confirmed_silent" if self._brightness_hud_shown else "confirmed") if ok else "failed"
                 self._brightness_hud_shown = False
@@ -737,14 +766,17 @@ class MonitorAgent:
             elif not ok:
                 # A later request will be recalculated from the next real read.
                 self._brightness_target = None
-        self._publish(read_hdr())
+            more_pending = bool(self._pending_brightness_plan)
+        # Do not hold the next keypress behind an unrelated HDR read or tray update.
+        if not more_pending:
+            self._publish(read_hdr())
 
     def _brightness_worker(self):
         while not self.stop_event.is_set():
             with self._brightness_condition:
-                while not self.stop_event.is_set() and not self._pending_brightness_steps:
+                while not self.stop_event.is_set() and not self._pending_brightness_plan:
                     self._brightness_condition.wait()
-                while not self.stop_event.is_set() and self._pending_brightness_steps:
+                while not self.stop_event.is_set() and self._pending_brightness_plan:
                     delay = self._brightness_due - time.monotonic()
                     if delay <= 0:
                         break
@@ -778,15 +810,25 @@ class MonitorAgent:
         self.tray.update(status, kind, mode)
 
 
+    def _try_background_device_io(self):
+        # Make the pending check and non-blocking acquisition atomic relative to
+        # hotkey enqueueing; once I/O starts it cannot safely be preempted.
+        with self._brightness_lock:
+            if self._brightness_inflight or self._pending_brightness_plan:
+                return False
+            return self._device_io_lock.acquire(blocking=False)
+
     def _refresh(self, now):
+        if not self._try_background_device_io():
+            return
         try:
-            with self._device_io_lock:
-                self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+            self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
         except Exception as exc:
             log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
-            with self._device_io_lock:
-                self.snapshot = {"connected": False, "color": None,
-                                 "dimming": None, "brightness": None}
+            self.snapshot = {"connected": False, "color": None,
+                             "dimming": None, "brightness": None}
+        finally:
+            self._device_io_lock.release()
         completed = time.monotonic()
         if self.snapshot.get("connected"):
             self.connection_failures = 0
@@ -806,8 +848,12 @@ class MonitorAgent:
         self._publish(hdr)
 
     def _sync(self, hdr):
-        with self._device_io_lock:
+        if not self._try_background_device_io():
+            return
+        try:
             self._sync_locked(hdr)
+        finally:
+            self._device_io_lock.release()
 
     def _sync_locked(self, hdr):
         if hdr is None or self.stop_event.is_set():

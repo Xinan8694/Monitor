@@ -4,9 +4,29 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 import threading
 import unittest
+import random
 from unittest.mock import patch
 
 import hdrosd
+
+
+class PlanMatcher:
+    def __init__(self, *steps):
+        self.steps = steps
+
+    def __eq__(self, plan):
+        if not isinstance(plan, hdrosd.BrightnessPlan):
+            return False
+        for value in range(hdrosd.BACKLIGHT_MIN, hdrosd.BACKLIGHT_MAX + 1):
+            expected = value
+            for step in self.steps:
+                expected = max(hdrosd.BACKLIGHT_MIN, min(hdrosd.BACKLIGHT_MAX, expected + step))
+            if plan.apply(value) != expected:
+                return False
+        return True
+
+    def __repr__(self):
+        return "PlanMatcher%r" % (self.steps,)
 
 
 class FakeTray:
@@ -26,6 +46,99 @@ class MonitorAgentTests(unittest.TestCase):
         self.tray = FakeTray()
         self.agent = hdrosd.MonitorAgent(self.tray)
         self.agent.snapshot = {"connected": True, "color": 3, "dimming": 0, "brightness": 42}
+
+    def test_ordered_plan_matches_each_keypress_at_both_limits(self):
+        randomizer = random.Random(42)
+        sequences = [(5, 5, -5), (-5, -5, 5), (5, -5), (-5, 5)]
+        sequences += [tuple(randomizer.choice((-5, 5)) for _ in range(80)) for _ in range(40)]
+        for steps in sequences:
+            left, right = hdrosd.BrightnessPlan(), hdrosd.BrightnessPlan()
+            split = len(steps) // 2
+            for step in steps[:split]:
+                left.add(step)
+            for step in steps[split:]:
+                right.add(step)
+            left.extend(right)
+            self.assertEqual(PlanMatcher(*steps), left)
+        plan = hdrosd.BrightnessPlan()
+        for step in (5, 5, -5):
+            plan.add(step)
+        self.assertEqual(plan.apply(97), 95)
+        plan = hdrosd.BrightnessPlan()
+        for step in (-5, -5, 5):
+            plan.add(step)
+        self.assertEqual(plan.apply(3), 6)
+
+    def test_hotkeys_use_ordered_plan_for_real_register_write(self):
+        self.agent.snapshot["brightness"] = 97
+        for step in (5, 5, -5):
+            self.agent.request_brightness_step(step)
+        self.assertEqual(self.tray.hud_updates[-1], (95, "target"))
+        with patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.deploy_jar", return_value=True), \
+             patch("hdrosd.shell", return_value="%s=95" % hdrosd._REGISTER_BACKLIGHT) as shell, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertIn(hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, 95), shell.call_args.args[0])
+        self.assertEqual(self.agent.snapshot["brightness"], 95)
+        self.assertEqual(self.tray.hud_updates[-1], (95, "confirmed_silent"))
+
+    def test_unknown_start_still_applies_boundary_steps_in_order(self):
+        plan = hdrosd.BrightnessPlan()
+        for step in (5, 5, -5):
+            plan.add(step)
+        with patch("hdrosd.os.path.isfile", return_value=True), \
+             patch("hdrosd.read_mtk_value", return_value=97) as read, \
+             patch("hdrosd.shell", return_value="%s=95" % hdrosd._REGISTER_BACKLIGHT) as shell:
+            self.assertEqual(hdrosd.step_backlight(plan, True, True, None), (True, True, 95))
+        read.assert_called_once_with(hdrosd._REGISTER_BACKLIGHT)
+        self.assertIn(hdrosd.jni(hdrosd._REGISTER_BACKLIGHT, 95), shell.call_args.args[0])
+
+    def test_background_io_defers_to_queued_or_inflight_hotkeys(self):
+        self.agent.request_brightness_step(5)
+        with patch("hdrosd.collect_monitor_snapshot") as collect, \
+             patch("hdrosd.read_hdr", return_value=False), \
+             patch("hdrosd.apply") as apply:
+            self.agent._refresh(0)
+            self.agent._sync(True)
+        collect.assert_not_called()
+        apply.assert_not_called()
+        self.agent._pending_brightness_plan = hdrosd.BrightnessPlan()
+        self.agent._brightness_inflight = True
+        self.assertFalse(self.agent._try_background_device_io())
+        self.agent._brightness_inflight = False
+        self.assertTrue(self.agent._try_background_device_io())
+        self.agent._device_io_lock.release()
+
+    def test_deferred_refresh_and_hdr_sync_run_after_hotkeys(self):
+        self.agent.request_brightness_step(5)
+        with patch("hdrosd.collect_monitor_snapshot", return_value=(self.agent.snapshot.copy(), True)) as collect, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._refresh(0)
+            collect.assert_not_called()
+            with patch("hdrosd.step_backlight", return_value=(True, True, 47)):
+                self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+            self.agent._refresh(0)
+            collect.assert_called_once()
+        with patch.object(self.agent, "_sync_locked") as sync:
+            self.agent._sync(False)
+            sync.assert_called_once_with(False)
+
+    def test_background_io_never_blocks_behind_device_operation(self):
+        held, release = threading.Event(), threading.Event()
+        def hold_device():
+            with self.agent._device_io_lock:
+                held.set()
+                release.wait(1)
+        thread = threading.Thread(target=hold_device)
+        thread.start()
+        try:
+            self.assertTrue(held.wait(1))
+            self.assertFalse(self.agent._try_background_device_io())
+        finally:
+            release.set()
+            thread.join(1)
+        self.assertFalse(thread.is_alive())
 
     def test_unknown_hdr_never_writes(self):
         with patch("hdrosd.apply", side_effect=AssertionError("must not write")):
@@ -70,14 +183,14 @@ class MonitorAgentTests(unittest.TestCase):
         self.assertTrue(self.agent.request_brightness_step(5))
         self.assertTrue(self.agent.request_brightness_step(5))
         self.assertTrue(self.agent.request_brightness_step(-5))
-        self.assertEqual(self.agent._pending_brightness_steps, 5)
+        self.assertEqual(PlanMatcher(5, 5, -5), self.agent._pending_brightness_plan)
         due = self.agent._brightness_due
         with patch("hdrosd.step_backlight", return_value=(True, True, 47)) as step, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(due - 0.01)
             step.assert_not_called()
             self.agent._apply_pending_brightness(due + 0.01)
-        step.assert_called_once_with(5, False, True, 42)
+        step.assert_called_once_with(PlanMatcher(5, 5, -5), False, True, 42)
         self.assertEqual(self.agent.snapshot["brightness"], 47)
 
     def test_hud_shows_target_then_confirmed_or_failed(self):
@@ -103,11 +216,14 @@ class MonitorAgentTests(unittest.TestCase):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
         self.assertEqual(self.tray.hud_updates[-1], (52, "target"))
 
-    def test_cancelled_queued_steps_clear_the_preview(self):
+    def test_opposite_steps_remain_ordered_until_evaluated(self):
         self.agent.request_brightness_step(5)
         self.agent.request_brightness_step(-5)
-        self.assertEqual(self.agent._pending_brightness_steps, 0)
-        self.assertIsNone(self.agent._brightness_target)
+        self.assertEqual(PlanMatcher(5, -5), self.agent._pending_brightness_plan)
+        with patch("hdrosd.step_backlight", return_value=(True, True, 42)) as step, \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        step.assert_called_once_with(PlanMatcher(5, -5), False, True, 42)
         self.assertEqual(self.tray.hud_updates[-1], (42, "confirmed_silent"))
 
     def test_unknown_initial_value_shows_first_confirmed_hud(self):
@@ -157,20 +273,32 @@ class MonitorAgentTests(unittest.TestCase):
         due = self.agent._brightness_due
 
         def write_with_another_keypress(delta, deployed, known_connected, current):
-            self.assertEqual(delta, 5)
+            self.assertEqual(PlanMatcher(5), delta)
             self.assertTrue(self.agent.request_brightness_step(5))
             return True, True, 47
 
         with patch("hdrosd.step_backlight", side_effect=write_with_another_keypress) as write, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(due + 1)
-        self.assertEqual(self.agent._pending_brightness_steps, 5)
+        self.assertEqual(PlanMatcher(5), self.agent._pending_brightness_plan)
         with patch("hdrosd.step_backlight", return_value=(True, True, 52)) as next_write, \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
-        write.assert_called_once_with(5, False, True, 42)
-        next_write.assert_called_once_with(5, True, True, 47)
+        write.assert_called_once_with(PlanMatcher(5), False, True, 42)
+        next_write.assert_called_once_with(PlanMatcher(5), True, True, 47)
         self.assertEqual(self.agent.snapshot["brightness"], 52)
+
+    def test_queued_hotkeys_do_not_wait_for_hdr_read_or_tray_publish(self):
+        self.agent.request_brightness_step(5)
+        def write(plan, deployed, known_connected, current):
+            self.agent.request_brightness_step(5)
+            return True, True, 47
+        with patch("hdrosd.step_backlight", side_effect=write), \
+             patch("hdrosd.read_hdr") as read_hdr:
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        read_hdr.assert_not_called()
+        self.assertFalse(self.tray.updates)
+        self.assertEqual(PlanMatcher(5), self.agent._pending_brightness_plan)
 
     def test_keypresses_while_waiting_for_device_lock_are_coalesced(self):
         self.agent.request_brightness_step(5)
@@ -195,7 +323,7 @@ class MonitorAgentTests(unittest.TestCase):
                 release.set()
                 worker.join(1)
             self.assertFalse(worker.is_alive())
-        step.assert_called_once_with(10, False, True, 42)
+        step.assert_called_once_with(PlanMatcher(5, 5), False, True, 42)
         self.assertEqual(self.tray.hud_updates[-1], (52, "confirmed_silent"))
 
     def test_step_backlight_reads_actual_register_then_writes_only_backlight(self):
