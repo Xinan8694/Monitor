@@ -1,49 +1,46 @@
 # HDR OSD 联动
 
-Windows HDR 开关一变，自动把 Redmi G Pro 32U 的两项设置切过去：
+Windows HDR 开关变化时，自动同步 Redmi G Pro 32U 的两项显示器设置：
 
-| HDR | 色域 | 分区控光 |
+| Windows HDR | 色域 | 分区控光 |
 |---|---|---|
-| 关 | sRGB | 关 |
-| 开 | 自动 | 高 |
+| 关闭 | sRGB | 关 |
+| 开启 | 自动 | 高 |
 
-**其它设置一律不碰**。[`hdrosd.py`](hdrosd.py) 使用 Python 标准库 Tkinter 提供一个小状态面板：显示 Windows HDR 状态、ADB 连接、显示器色域/分区控光的 MTK 寄存器实读值。默认自动跟随稳定的 Windows HDR 状态；状态不确定时不会写成 SDR。
+软件没有主面板或自动跟随开关：自动跟随始终开启。它以右下角系统托盘图标常驻，图标提示文字会显示 Windows HDR、ADB 连接、MTK 寄存器的实际色域/控光值、同步状态和开机自启状态。右键可查看状态、开/关当前用户的开机自启或退出并清理。
 
 ## 准备
 
-1. Windows 10 1709+ / 11，装 Python 3.8+。
-2. 显示器联网，和电脑同一局域网；在显示器上打开 **设置 → 账号与安全 → ADB 调试**，第一次连接会弹授权，选「始终允许」。
-3. 电脑上有 `adb`（Android platform-tools 里的 `adb.exe` + 两个 `AdbWin*.dll`），放进 PATH 或程序目录。
-4. 改 `hdrosd.py` 顶部的 `MONITOR_IP`（留空会自动扫一次局域网）、`ADB`（如果需要）。档位在 `SDR` / `HDR` 两行。
+1. Windows 10 1709+ / 11，安装 Python 3.8+。
+2. 显示器联网并与电脑处于同一局域网；在显示器上打开 **设置 → 账号与安全 → ADB 调试**，首次连接时选择「始终允许」。
+3. 电脑上安装 Android platform-tools，确保 `adb.exe` 和 `AdbWin*.dll` 在 PATH 中，或放在程序目录。
+4. 显示器 IP 固定为 `192.168.5.25`；如网络配置有变，再修改 `hdrosd.py` 顶部 `MONITOR_IP`。档位常量为 `SDR = (3, 0)` / `HDR = (0, 3)`，格式是 `(色域, 控光)`。
 
-## 跑
+## 启动与托盘操作
+
+双击 `启动.vbs`，或运行：
 
 ```bat
-python hdrosd.py --discover     :: 找显示器 IP（不确定就先跑这个）
-python hdrosd.py --once         :: 按当前 HDR 状态写一次，去 OSD 看一眼
-双击 启动.vbs                   :: 打开可见状态面板并自动监测
+pythonw.exe hdrosd.py
 ```
 
-双击 `启动.vbs` 会打开状态面板；点窗口关闭或“退出并清理”会结束本程序启动的 ADB 客户端，并关闭本程序专用的 ADB server（5038 端口，不影响其他工具的默认 5037 server）。想开机自启：把 `启动.vbs` 的快捷方式丢进 `shell:startup`。日志在 `%LOCALAPPDATA%\hdrosd.log`。面板读的是 MTK 寄存器的实际回读值；仅 Android settings 写入成功不再算作同步成功。
+首次启动会自动为当前 Windows 用户注册开机自启，启动后自动连接显示器并开始跟随 HDR。设备暂不可用时会自动重试：连接失败后间隔逐步从 5 秒延长至最多 60 秒；已连接时每 4 秒回读一次寄存器。HDR 状态每 250 毫秒检查一次，并需稳定 0.5 秒才触发配置切换。
 
-想换档位就改常量：`SDR = (3, 0)` / `HDR = (0, 3)`，格式 `(色域, 控光)`：
+右键托盘图标可查看当前状态、开启/关闭开机自启、退出并清理。单实例运行可避免手动启动与登录自启重复连接。程序使用独立 ADB server（5038 端口），正常退出会结束本程序的 ADB 客户端并关闭该 server，不影响其他工具默认使用的 5037 端口。Windows Job Object 会尽力在进程被强制结束时终止其 ADB 子进程；任务管理器强杀时，任何应用层清理都不能保证在所有系统配置下执行。日志位于 `%LOCALAPPDATA%\hdrosd.log`。
 
-- 色域：0 自动 / 3 sRGB / 4 AdobeRGB / 5 BT2020 / 6 DCI-P3 / 7 BT709
-- 控光：0 关 / 1 低 / 2 中 / 3 高
+也可用 `python hdrosd.py --discover` 诊断局域网内的显示器，或用 `python hdrosd.py --once` 按当前可明确读取的 Windows HDR 状态执行一次同步；HDR 状态未知时命令会安全退出，不会猜作 SDR。
 
-## 原理（两句）
+色域值：0 自动 / 3 sRGB / 4 AdobeRGB / 5 BT.2020 / 6 DCI-P3 / 7 BT.709；分区控光值：0 关 / 1 低 / 2 中 / 3 高。色域“自动”(0)由显示器固件按输入信号决定，不代表固定色彩空间。
 
-DDC/CI 不含色域和分区控光，只能走显示器内置系统的无线 ADB。程序用 `DisplayConfigGetDeviceInfo` 读取 Windows HDR 状态，再通过 `adb shell` 直写两个 MTK 寄存器和 4 个 Android settings 键，最后发画质刷新广播。
-面板每 250 毫秒检查 HDR；同一状态连续稳定 0.5 秒才同步，并在写入前后复查，来回切换时丢弃过期写入。两个 MTK 寄存器通过一次 batchGet 批量回读；不匹配时自动退避重试。寄存器状态每 4 秒刷新一次。JNI 回读思路参考 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox/releases/tag/v2.9.2)。
+## 原理与核验
 
-`MtkDirectTool.jar`（5 KB）是直写寄存器用的 helper，来自
-[HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT，
-其 README 说明原出自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)）。
-第一次连接会 push 到显示器缓存。桌面界面仍是本项目的小面板，寄存器回读协议参考上述项目。请保留此文件；缺少 helper 时程序会明确报错，不会把 settings-only 写入冒充为成功。
+程序使用 `DisplayConfigGetDeviceInfo` 读取 Windows 当前 HDR enabled 标志；状态不明或多屏目标不确定时不写入。通过无线 ADB 直写 MTK 寄存器和对应 Android settings，再发送画质刷新广播。写入前后都会检查 HDR 状态；只有 MTK 寄存器实际回读值匹配目标，才显示为同步成功。寄存器以一次 `batchGet` 批量读取，状态不一致会自动退避重试。
+
+`MtkDirectTool.jar`（约 5 KB）是寄存器读写 helper，来自 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT；其 README 说明原出自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)）。请保留它与 `hdrosd.py` 在同一目录；缺少 helper 时不会把仅写入 Android settings 冒充为同步成功。
 
 ## 出问题
 
-- 连不上：确认 ADB 调试开关、同一局域网、首次授权；IP 变了就改 `MONITOR_IP` 或重跑 `--discover`。
-- 写了没变化：确认 `MtkDirectTool.jar` 和 `hdrosd.py` 在同一目录，看 `%LOCALAPPDATA%\hdrosd.log`。
-- 多屏：默认按 EDID 里的 `XMI` 选屏，两块都是小米时改 `MONITOR_MATCH` 为具体型号片段。
-- 显示器重启后 ADB 可能被关掉，重新打开即可。
+- 托盘显示 ADB 未连接：确认显示器 ADB 调试已打开、网络可达且首次授权已允许；检查 `adb.exe` 是否在 PATH。
+- 寄存器未读取：确认 `MtkDirectTool.jar` 与脚本在同一目录，并查看 `%LOCALAPPDATA%\hdrosd.log`。
+- 多屏时 HDR 状态未知：默认按 EDID 中的 `XMI` 选择目标屏；若连接多个小米显示器，可把 `MONITOR_MATCH` 改为目标型号片段。
+- 显示器重启后若 ADB 调试服务关闭，请在显示器端重新打开。

@@ -1,4 +1,4 @@
-' Launch the HDR OSD status panel without a console window.
+' Launch the HDR OSD tray monitor without a console window.
 Option Explicit
 Dim sh, fso, here, cmd
 Set sh = CreateObject("WScript.Shell")
