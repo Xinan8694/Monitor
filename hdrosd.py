@@ -1,15 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-HDR 开关 -> 显示器色域 / 分区控光（Redmi G Pro 32U）
-
-    HDR 关：色域 sRGB，分区控光 关
-    HDR 开：色域 自动，分区控光 高
-
-使用标准库 Tkinter 显示小面板。面板实时显示 Windows HDR、ADB 连接和 MTK 寄存器回读值；
-勾选自动跟随后会在 HDR 切换时同步。双击 启动.vbs 打开面板，
-或 `python hdrosd.py --once` 在命令行执行一次同步。
-"""
+"""Follow Windows HDR in the notification area; verify changes via MTK registers."""
 
 import ctypes
 import os
@@ -20,9 +11,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 # ── 配置 ──────────────────────────────────────────────────────────
 MONITOR_IP = "192.168.5.25"  # 显示器 IP；--discover 可单独扫描局域网
-ADB = "adb"            # adb.exe 路径，或放进 PATH
+ADB = os.path.join(HERE, "adb.exe") if os.path.isfile(os.path.join(HERE, "adb.exe")) else "adb"
 SDR = (3, 0)           # (色域=sRGB, 控光=关)
 HDR = (0, 3)           # (色域=自动, 控光=高)
 MONITOR_MATCH = "XMI"  # 多屏时选 EDID 里带这个的屏
@@ -34,7 +27,6 @@ _ADB_GUARD = threading.RLock()
 _ADB_PROCESSES = set()
 _SHUTTING_DOWN = False
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.join(HERE, "MtkDirectTool.jar")          # 5KB，直写 MTK 寄存器
 REMOTE_JAR = "/data/data/mitv.service/cache/MtkDirectTool.jar"
 LOG = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "hdrosd.log")
@@ -287,11 +279,11 @@ def connect():
             log("发现显示器 %s" % MONITOR_IP)
     if not MONITOR_IP:
         return False
-    if adb("-s", serial(), "get-state") == "device":
+    if adb("-s", serial(), "get-state", timeout=2) == "device":
         return True
-    adb("disconnect", serial())
-    adb("connect", serial())
-    return adb("-s", serial(), "get-state") == "device"
+    adb("disconnect", serial(), timeout=2)
+    adb("connect", serial(), timeout=3)
+    return adb("-s", serial(), "get-state", timeout=2) == "device"
 
 
 def jni_command(*args):
@@ -349,7 +341,7 @@ def deploy_jar():
     return True
 
 
-def apply(cs, ld, deployed):
+def apply(cs, ld, deployed, expected_hdr=None):
     """写入目标设置，并以 MTK 寄存器回读结果确认是否真的生效。"""
     if not connect():
         log("显示器 ADB 连不上")
@@ -362,6 +354,9 @@ def apply(cs, ld, deployed):
     if not deployed:
         log("MtkDirectTool.jar 部署失败")
         return False, False
+    if expected_hdr is not None and read_hdr() is not expected_hdr:
+        log("写入前 HDR 状态已变化，取消过期配置")
+        return False, deployed
 
     cmds = [jni("g_video__vid_gamut_mapping_mode", cs),
             jni("g_video__vid_local_dimming", ld)]
@@ -399,210 +394,354 @@ def apply(cs, ld, deployed):
     return ok, deployed
 
 
-# ── 可见状态面板 ───────────────────────────────────────────────────
-def panel_run():
-    if sys.platform != "win32":
-        print("状态面板需要 Windows")
-        return 1
-    import tkinter as tk
-    from tkinter import ttk
+# ── 托盘常驻、开机自启与轻量重连 ─────────────────────────────────────
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+PREF_KEY = r"Software\Monitor\HDROSD"
+RUN_VALUE = "HDR OSD"
+PREF_VALUE = "AutostartDisabled"
 
-    colors = {0: "自动", 3: "sRGB", 4: "AdobeRGB", 5: "BT.2020", 6: "DCI-P3", 7: "BT.709"}
-    dimming = {0: "关", 1: "低", 2: "中", 3: "高"}
-    root = tk.Tk()
-    root.title("HDR OSD 状态面板")
-    root.geometry("540x440")
-    root.resizable(False, False)
 
-    win_var = tk.StringVar(value="读取中…")
-    adb_var = tk.StringVar(value="读取中…")
-    color_var = tk.StringVar(value="尚未读取")
-    dimming_var = tk.StringVar(value="尚未读取")
-    target_var = tk.StringVar(value="等待 HDR 状态")
-    verify_var = tk.StringVar(value="等待寄存器回读")
-    action_var = tk.StringVar(value="启动中")
-    auto_var = tk.BooleanVar(value=True)
-    busy = {"value": False}
-    closing = {"value": False}
-    runtime = {"deployed": False, "last_status": 0.0}
-    tracker = HDRTransitionGuard(SETTLE)
+def _winreg():
+    import winreg
+    return winreg
 
-    outer = ttk.Frame(root, padding=16)
-    outer.pack(fill="both", expand=True)
-    ttk.Label(outer, text="HDR OSD 联动", font=("Segoe UI", 16, "bold")).pack(anchor="w")
-    ttk.Label(outer, text="Windows HDR 状态与显示器 MTK 寄存器实读值", foreground="#555").pack(anchor="w", pady=(0, 10))
 
-    details = ttk.LabelFrame(outer, text="当前状态", padding=(12, 8))
-    details.pack(fill="x")
-    for label, variable in (("Windows HDR", win_var), ("显示器 ADB", adb_var),
-                            ("色域寄存器", color_var), ("分区控光寄存器", dimming_var),
-                            ("目标配置", target_var), ("核验", verify_var)):
-        row = ttk.Frame(details)
-        row.pack(fill="x", pady=2)
-        ttk.Label(row, text=label, width=16).pack(side="left")
-        ttk.Label(row, textvariable=variable, font=("Segoe UI", 10, "bold")).pack(side="left", fill="x", expand=True)
+def _startup_command():
+    executable = sys.executable
+    if os.path.basename(executable).lower() == "python.exe":
+        pythonw = os.path.join(os.path.dirname(executable), "pythonw.exe")
+        if os.path.isfile(pythonw):
+            executable = pythonw
+    return '"%s" "%s"' % (executable, os.path.abspath(__file__))
 
-    def toggle_auto():
-        if auto_var.get():
-            tracker.request_resync()
 
-    auto_check = ttk.Checkbutton(outer, text="Windows HDR 切换时自动同步", variable=auto_var,
-                                 command=toggle_auto)
-    auto_check.pack(anchor="w", pady=(9, 4))
-    exit_btn = ttk.Button(outer, text="退出并清理")
-    exit_btn.pack(anchor="w")
-    ttk.Label(outer, textvariable=action_var, foreground="#555", wraplength=430).pack(anchor="w", pady=(8, 0))
-    ttk.Label(outer, text="HDR 色域“自动”(0)由固件按输入信号决定；状态不明时不会写入。寄存器不匹配会自动重试。",
-              foreground="#666", wraplength=490).pack(anchor="w", pady=(4, 0))
-
-    def show_snapshot(snapshot):
-        hdr = snapshot.get("hdr")
-        win_var.set("开启" if hdr is True else "关闭" if hdr is False else "无法读取")
-        adb_var.set(snapshot.get("adb", "未知"))
-        actual_cs = snapshot.get("color")
-        actual_ld = snapshot.get("dimming")
-        color_var.set("无法读取" if actual_cs is None else "%s (%d)" % (colors.get(actual_cs, "未知"), actual_cs))
-        dimming_var.set("无法读取" if actual_ld is None else "%s (%d)" % (dimming.get(actual_ld, "未知"), actual_ld))
-        if hdr is None:
-            target_var.set("Windows HDR 状态不可用")
-            verify_var.set("无法核验目标")
-        else:
-            desired_cs, desired_ld = HDR if hdr else SDR
-            target_var.set("%s / 分区控光 %s" % (colors[desired_cs], dimming[desired_ld]))
-            if actual_cs is None or actual_ld is None:
-                verify_var.set("读不到 MTK 寄存器，未确认生效")
-            elif (actual_cs, actual_ld) == (desired_cs, desired_ld):
-                verify_var.set("寄存器与目标一致")
+def set_autostart(enabled):
+    """Set the current-user startup entry and remember an explicit opt-out."""
+    try:
+        winreg = _winreg()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
             else:
-                verify_var.set("不一致：当前 (%s, %s)，目标 (%s, %s)" %
-                               (actual_cs, actual_ld, desired_cs, desired_ld))
-        action_var.set(snapshot.get("message", "已刷新"))
+                try:
+                    winreg.DeleteValue(key, RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, PREF_KEY, 0,
+                                winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, PREF_VALUE, 0, winreg.REG_DWORD, 0 if enabled else 1)
+        return True
+    except OSError as exc:
+        log("开机自启注册表更新失败：%s" % exc)
+        return False
 
-    def collect_snapshot(hdr):
-        if not connect():
-            return {"hdr": hdr, "adb": "未连接（检查 IP / ADB 授权）", "color": None,
-                    "dimming": None, "message": "无法连接显示器"}
-        deployed = runtime["deployed"]
-        if not deployed:
-            deployed = deploy_jar()
-            runtime["deployed"] = deployed
-        if not deployed:
-            return {"hdr": hdr, "adb": "已连接", "color": None, "dimming": None,
-                    "message": "ADB 已连接，但 MtkDirectTool.jar 部署失败"}
-        model = shell("getprop ro.product.model") or "设备已连接"
-        actual = read_mtk_values(("g_video__vid_gamut_mapping_mode", "g_video__vid_local_dimming"))
-        color_value = actual.get("g_video__vid_gamut_mapping_mode")
-        dimming_value = actual.get("g_video__vid_local_dimming")
-        return {"hdr": hdr, "adb": "已连接：" + model,
-                "color": color_value, "dimming": dimming_value,
-                "message": "状态已从显示器寄存器读取"}
 
-    def set_busy(value, message=None):
-        busy["value"] = value
-        auto_check.configure(state="disabled" if value else "normal")
-        if message:
-            action_var.set(message)
-
-    def run_job(job, on_done):
-        if busy["value"] or closing["value"]:
-            return
-        set_busy(True, "正在读取/同步…")
-        def worker():
-            try:
-                result = job()
-            except Exception as exc:
-                failed_at = time.monotonic()
-                failed_state = read_hdr()
-                if failed_state is not None:
-                    tracker.mark_failed(failed_state, failed_at)
-                runtime["last_status"] = failed_at
-                result = {"hdr": failed_state, "adb": "状态异常", "color": None,
-                          "dimming": None, "message": "%s: %s" % (type(exc).__name__, exc)}
-            if closing["value"]:
-                return
-            try:
-                root.after(0, lambda: (set_busy(False), on_done(result)))
-            except tk.TclError:
-                pass
-        threading.Thread(target=worker, daemon=True).start()
-
-    def profile_matches(snapshot, hdr):
-        if hdr is None:
+def ensure_autostart():
+    """Register on first run, but respect a user's saved decision to disable it."""
+    try:
+        winreg = _winreg()
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PREF_KEY, 0,
+                                winreg.KEY_QUERY_VALUE) as key:
+                disabled, _ = winreg.QueryValueEx(key, PREF_VALUE)
+        except FileNotFoundError:
+            return set_autostart(True)
+        if disabled:
             return False
-        expected_cs, expected_ld = HDR if hdr else SDR
-        return (snapshot.get("color"), snapshot.get("dimming")) == (expected_cs, expected_ld)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_QUERY_VALUE) as key:
+            command, _ = winreg.QueryValueEx(key, RUN_VALUE)
+        if command != _startup_command():
+            return set_autostart(True)
+        return True
+    except FileNotFoundError:
+        return set_autostart(True)
+    except OSError as exc:
+        log("读取开机自启状态失败：%s" % exc)
+        return False
 
-    def poll():
-        if closing["value"]:
+
+_INSTANCE_MUTEX = None
+_JOB_HANDLE = None
+
+
+def acquire_single_instance():
+    global _INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.SetLastError.argtypes = [ctypes.c_uint32]
+    kernel32.SetLastError.restype = None
+    kernel32.SetLastError(0)
+    handle = kernel32.CreateMutexW(None, False, "Local\\Monitor.HDROSD.Singleton")
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _INSTANCE_MUTEX = handle
+    return True
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64), ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32), ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32), ("SchedulingClass", ctypes.c_uint32)]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint64) for name in
+                ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                 "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS), ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+def enable_kill_on_close_job():
+    """Best-effort containment: closing the app also terminates its ADB descendants."""
+    global _JOB_HANDLE
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                  ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    handle = kernel32.CreateJobObjectW(None, None)
+    if not handle:
+        log("创建 ADB 子进程清理 Job Object 失败")
+        return False
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = (kernel32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+          and kernel32.AssignProcessToJobObject(handle, kernel32.GetCurrentProcess()))
+    if not ok:
+        log("启用 ADB 子进程强制清理失败：%s" % ctypes.WinError(ctypes.get_last_error()))
+        kernel32.CloseHandle(handle)
+        return False
+    _JOB_HANDLE = handle  # Keep open until process exit; Windows then terminates job members.
+    return True
+
+
+_COLOR_NAMES = {0: "自动", 3: "sRGB", 4: "AdobeRGB", 5: "BT.2020", 6: "DCI-P3", 7: "BT.709"}
+_DIMMING_NAMES = {0: "关", 1: "低", 2: "中", 3: "高"}
+_REGISTER_CS = "g_video__vid_gamut_mapping_mode"
+_REGISTER_LD = "g_video__vid_local_dimming"
+
+
+def profile_matches(snapshot, hdr):
+    if hdr is None:
+        return False
+    expected = HDR if hdr else SDR
+    return (snapshot.get("color"), snapshot.get("dimming")) == expected
+
+
+def collect_monitor_snapshot(deployed):
+    """Read connection and actual registers; never infer success from settings alone."""
+    if not connect():
+        return {"connected": False, "model": "未连接", "color": None, "dimming": None}, deployed
+    if not deployed:
+        deployed = deploy_jar()
+    if not deployed:
+        return {"connected": True, "model": "ADB 已连接，helper 部署失败",
+                "color": None, "dimming": None}, False
+    model = shell("getprop ro.product.model", timeout=4) or "设备已连接"
+    actual = read_mtk_values((_REGISTER_CS, _REGISTER_LD))
+    return {"connected": True, "model": model,
+            "color": actual.get(_REGISTER_CS), "dimming": actual.get(_REGISTER_LD)}, deployed
+
+
+class MonitorAgent:
+    def __init__(self, tray, startup_enabled):
+        self.tray = tray
+        self.startup_enabled = startup_enabled
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.tracker = HDRTransitionGuard(SETTLE)
+        self.snapshot = {"connected": False, "model": "正在连接", "color": None, "dimming": None}
+        self.deployed = False
+        self.next_refresh = 0.0
+        self.next_connect = 0.0
+        self.connection_failures = 0
+        self.last_hdr = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="HDR monitor", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def _publish(self, hdr, note=""):
+        snap = self.snapshot
+        hdr_text = "HDR未知" if hdr is None else "HDR开启" if hdr else "HDR关闭"
+        if not snap.get("connected"):
+            adb_text, kind, sync_text = "ADB未连接", "error", "自动重试中"
+        else:
+            adb_text = "ADB已连接"
+            cs, ld = snap.get("color"), snap.get("dimming")
+            if cs is None or ld is None:
+                sync_text, kind = "寄存器未读", "warn"
+            elif profile_matches(snap, hdr):
+                sync_text = "已同步" if self.tracker.confirmed is hdr else "寄存器匹配"
+                kind = "ok"
+            else:
+                sync_text, kind = "等待同步", "warn"
+        if hdr is None:
+            kind = "warn"
+        color_value, dimming_value = snap.get("color"), snap.get("dimming")
+        color = ("未读" if color_value is None else "%s(%d)" %
+                 (_COLOR_NAMES.get(color_value, "未知"), color_value))
+        dimming = ("未读" if dimming_value is None else "%s(%d)" %
+                   (_DIMMING_NAMES.get(dimming_value, "未知"), dimming_value))
+        startup = "自启开" if self.startup_enabled else "自启关"
+        status = "%s | %s | 色域%s/控光%s | %s | %s" % (
+            hdr_text, adb_text, color, dimming, sync_text, startup)
+        if note:
+            status += " | " + note
+        self.tray.update(status, kind)
+
+    def _refresh(self, now):
+        try:
+            self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+        except Exception as exc:
+            log("读取显示器状态失败：%s: %s" % (type(exc).__name__, exc))
+            self.snapshot = {"connected": False, "model": "读取异常", "color": None, "dimming": None}
+        completed = time.monotonic()
+        if self.snapshot.get("connected"):
+            self.connection_failures = 0
+            self.next_connect = completed
+            self.next_refresh = completed + STATUS_REFRESH_SEC
+        else:
+            self.connection_failures += 1
+            delay = min(60.0, 5.0 * (2 ** min(self.connection_failures - 1, 4)))
+            self.next_connect = completed + delay
+            self.next_refresh = self.next_connect
+        hdr = read_hdr()
+        if hdr is not None and self.tracker.candidate == hdr and completed - self.tracker.candidate_since >= SETTLE:
+            if profile_matches(self.snapshot, hdr):
+                self.tracker.mark_applied(hdr, completed)
+            elif self.tracker.confirmed == hdr:
+                self.tracker.mark_failed(hdr, completed)
+        self._publish(hdr)
+
+    def _sync(self, hdr):
+        if hdr is None or self.stop_event.is_set():
             return
-        if not busy["value"]:
-            try:
-                hdr = read_hdr()
-            except Exception:
-                hdr = None
+        before = read_hdr()
+        now = time.monotonic()
+        if before is not hdr:
+            self.tracker.observe(before, now)
+            self._publish(before, "状态变化，取消旧配置")
+            return
+        if not self.snapshot.get("connected"):
+            self._publish(hdr, "等待显示器连接")
+            return
+        if profile_matches(self.snapshot, hdr):
+            self.tracker.mark_applied(hdr, now)
+            self._publish(hdr)
+            return
+        cs, ld = HDR if hdr else SDR
+        ok, self.deployed = apply(cs, ld, self.deployed, expected_hdr=hdr)
+        after = read_hdr()
+        if after is not hdr:
+            self.tracker.mark_changed_during_write(after, time.monotonic())
+            self._publish(after, "同步期间状态变化，等待稳定")
+            return
+        try:
+            self.snapshot, self.deployed = collect_monitor_snapshot(self.deployed)
+        except Exception as exc:
+            log("写入后寄存器回读失败：%s" % exc)
+        completed = time.monotonic()
+        if ok and profile_matches(self.snapshot, hdr) and after is hdr:
+            self.tracker.mark_applied(hdr, completed)
+            log("托盘自动跟随同步确认：HDR=%s" % ("开" if hdr else "关"))
+            self._publish(hdr)
+        else:
+            self.tracker.mark_failed(hdr, completed)
+            self._publish(hdr, "寄存器未确认，退避重试")
+        self.next_refresh = time.monotonic() + STATUS_REFRESH_SEC
+
+    def _run(self):
+        self.tray.update("启动中 | 自动跟随 Windows HDR：始终开启", "warn")
+        while not self.stop_event.is_set():
             now = time.monotonic()
-            sync_due = auto_var.get() and tracker.observe(hdr, now)
-            status_due = now - runtime["last_status"] >= STATUS_REFRESH_SEC
-            if sync_due or status_due:
-                auto_enabled = auto_var.get()
-                requested_hdr = hdr
-
-                def job():
-                    note = "状态已读取"
-                    if sync_due:
-                        # Recheck just before writing: cancel a stale transition if
-                        # Windows HDR changed during the debounce window.
-                        current = read_hdr()
-                        if current != requested_hdr:
-                            tracker.observe(current, time.monotonic())
-                            snapshot = collect_snapshot(current)
-                            note = "状态在同步前又变化，已取消过期写入"
-                        else:
-                            cs, ld = HDR if requested_hdr else SDR
-                            ok, deployed = apply(cs, ld, runtime["deployed"])
-                            runtime["deployed"] = deployed
-                            current = read_hdr()
-                            snapshot = collect_snapshot(current)
-                            completed_at = time.monotonic()
-                            if current != requested_hdr:
-                                tracker.mark_changed_during_write(current, completed_at)
-                                note = "同步期间 HDR 又变化；等待新状态稳定后重试"
-                            elif ok and profile_matches(snapshot, requested_hdr):
-                                tracker.mark_applied(requested_hdr, completed_at)
-                                note = "HDR 状态已同步并通过寄存器核验"
-                            else:
-                                tracker.mark_failed(requested_hdr, completed_at)
-                                note = "寄存器未达到目标；将退避重试"
+            if now >= self.next_refresh:
+                self._refresh(now)
+            hdr = read_hdr()
+            sync_due = self.tracker.observe(hdr, time.monotonic())
+            if hdr is not None and hdr != self.last_hdr:
+                self.last_hdr = hdr
+                self._publish(hdr, "HDR状态已变化")
+            if sync_due:
+                if self.snapshot.get("connected"):
+                    self._sync(hdr)
+                elif time.monotonic() >= self.next_connect:
+                    # Connection retries are exponentially backed off when the display is offline.
+                    self._refresh(time.monotonic())
+                    if self.snapshot.get("connected"):
+                        self._sync(hdr)
                     else:
-                        current = read_hdr()
-                        snapshot = collect_snapshot(current)
-                        if auto_enabled and current is not None and not profile_matches(snapshot, current):
-                            tracker.mark_failed(current, time.monotonic())
-                            note = "实际寄存器与目标不一致；将自动重试"
-                    runtime["last_status"] = time.monotonic()
-                    snapshot["message"] = note if note != "状态已读取" else snapshot.get("message", note)
-                    return snapshot
+                        self._publish(hdr, "连接失败，稍后重试")
+            self.stop_event.wait(HDR_POLL_MS / 1000.0)
 
-                run_job(job, show_snapshot)
-        root.after(HDR_POLL_MS, poll)
 
-    def close_panel():
-        if closing["value"]:
-            return
-        closing["value"] = True
-        set_busy(True, "正在关闭并清理本程序的 ADB 后台进程…")
-        def cleanup():
-            stop_runtime()
-            try:
-                root.after(0, root.destroy)
-            except tk.TclError:
-                pass
-        threading.Thread(target=cleanup, daemon=True).start()
+def tray_run():
+    if sys.platform != "win32":
+        print("托盘常驻需要 Windows；诊断用 --discover / --once")
+        return 1
+    from tray_icon import WindowsTray
 
-    exit_btn.configure(command=close_panel)
-    root.protocol("WM_DELETE_WINDOW", close_panel)
-    root.after(150, poll)
-    root.mainloop()
+    if not acquire_single_instance():
+        return 0
+    enable_kill_on_close_job()
+    startup_enabled = ensure_autostart()
+    try:
+        tray = WindowsTray(startup_enabled=startup_enabled)
+    except Exception as exc:
+        log("创建托盘图标失败：%s: %s" % (type(exc).__name__, exc))
+        stop_runtime()
+        return 1
+
+    agent = MonitorAgent(tray, startup_enabled)
+
+    def toggle_autostart():
+        enabled = not tray.startup_enabled
+        success = set_autostart(enabled)
+        if success:
+            tray.set_startup_enabled(enabled)
+            agent.startup_enabled = enabled
+            agent._publish(read_hdr())
+        return success
+
+    tray._on_toggle_autostart = toggle_autostart
+    agent.start()
+    try:
+        tray.run()
+    finally:
+        agent.stop()
+        stop_runtime()
+        tray.close()
     return 0
 
 
@@ -617,12 +756,12 @@ def main():
     if "--once" in sys.argv:
         hdr = read_hdr()
         if hdr is None:
-            print("读不到 HDR 状态（需要 Windows 10 1709+），可用 `python hdrosd.py sdr / hdr` 强制")
+            print("读不到 HDR 状态（需要 Windows 10 1709+）；为安全起见不猜测 SDR")
             stop_runtime()
             return 1
         cs, ld = HDR if hdr else SDR
         try:
-            ok, _ = apply(cs, ld, False)
+            ok, _ = apply(cs, ld, False, expected_hdr=hdr)
         finally:
             stop_runtime()
         return 0 if ok else 1
@@ -633,11 +772,8 @@ def main():
         finally:
             stop_runtime()
         return 0 if ok else 1
-    if sys.platform != "win32":
-        print("常驻需要 Windows；诊断用 --discover / --once")
-        return 1
-    log("启动，显示器=%s" % (MONITOR_IP or "自动发现"))
-    return panel_run()
+    log("启动托盘常驻，显示器=%s" % MONITOR_IP)
+    return tray_run()
 
 
 if __name__ == "__main__":
