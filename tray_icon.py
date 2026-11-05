@@ -1,12 +1,13 @@
-"""Small Win32 notification-area icon for the HDR/SDR tray monitor."""
+"""Minimal Win32 tray icon using the Windows Segoe UI font."""
 import ctypes
-import os
 import sys
 import threading
 
 _CALL = ctypes.WINFUNCTYPE if hasattr(ctypes, "WINFUNCTYPE") else ctypes.CFUNCTYPE
 
 DWORD = ctypes.c_uint32
+WORD = ctypes.c_uint16
+LONG = ctypes.c_int32
 UINT = ctypes.c_uint32
 INT = ctypes.c_int32
 HANDLE = ctypes.c_void_p
@@ -32,17 +33,26 @@ MF_STRING = 0x00000000
 TPM_RETURNCMD = 0x00000100
 TPM_RIGHTBUTTON = 0x00000002
 
-IMAGE_ICON = 1
-LR_LOADFROMFILE = 0x0010
-LR_DEFAULTSIZE = 0x0040
-IDI_ERROR = 32513
-IDI_WARNING = 32515
-IDI_INFORMATION = 32516
-CMD_EXIT = 1001
+CMD_CLOSE = 1001
+ICON_SIZE = 32
+FONT_FACE = "Segoe UI"
+COLOR_WINDOWTEXT = 8
+DIB_RGB_COLORS = 0
+BI_RGB = 0
+ANTIALIASED_QUALITY = 4
+DEFAULT_CHARSET = 1
+DT_CENTER = 0x00000001
+DT_VCENTER = 0x00000004
+DT_SINGLELINE = 0x00000020
+DT_NOPREFIX = 0x00000800
 
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", INT), ("y", INT)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
 
 
 class MSG(ctypes.Structure):
@@ -52,8 +62,8 @@ class MSG(ctypes.Structure):
 
 
 class GUID(ctypes.Structure):
-    _fields_ = [("Data1", DWORD), ("Data2", ctypes.c_uint16),
-                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+    _fields_ = [("Data1", DWORD), ("Data2", WORD),
+                ("Data3", WORD), ("Data4", ctypes.c_ubyte * 8)]
 
 
 class NOTIFYICONDATAW(ctypes.Structure):
@@ -73,27 +83,62 @@ class WNDCLASSW(ctypes.Structure):
                 ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p)]
 
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", DWORD), ("biWidth", LONG), ("biHeight", LONG),
+                ("biPlanes", WORD), ("biBitCount", WORD), ("biCompression", DWORD),
+                ("biSizeImage", DWORD), ("biXPelsPerMeter", LONG),
+                ("biYPelsPerMeter", LONG), ("biClrUsed", DWORD),
+                ("biClrImportant", DWORD)]
+
+
+class RGBQUAD(ctypes.Structure):
+    _fields_ = [("rgbBlue", ctypes.c_ubyte), ("rgbGreen", ctypes.c_ubyte),
+                ("rgbRed", ctypes.c_ubyte), ("rgbReserved", ctypes.c_ubyte)]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", RGBQUAD * 1)]
+
+
+class ICONINFO(ctypes.Structure):
+    _fields_ = [("fIcon", ctypes.c_int), ("xHotspot", DWORD), ("yHotspot", DWORD),
+                ("hbmMask", HANDLE), ("hbmColor", HANDLE)]
+
+
 _WNDPROC = _CALL(LRESULT, HANDLE, UINT, WPARAM, LPARAM)
 
 
+def glyph_for_mode(mode):
+    return {"sdr": "S", "hdr": "H"}.get(mode, "?")
+
+
 class WindowsTray:
-    """A tiny tray icon: S for SDR, H for HDR, with only Close in its menu."""
+    """Text-only S/H/? tray icon in Segoe UI; context menu contains only Close."""
 
     def __init__(self):
         if sys.platform != "win32":
             raise OSError("Windows notification area is only available on Windows")
         self._lock = threading.RLock()
-        self._status = "?，分区控光：?，亮度：?"
+        self._status = "?  分区控光:?  亮度:?"
         self._mode = None
-        self._kind = "warn"
         self._added = False
         self._closed = False
         self._class_name = "MonitorHdrOsmTrayWindow"
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._shell32 = ctypes.WinDLL("shell32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._setup_api()
-        self._icons, self._owned_icons = self._load_icons()
+        self._icons = {}
+        self._owned_icons = []
+        for key, glyph in (("sdr", "S"), ("hdr", "H"), ("unknown", "?")):
+            icon = self._create_text_icon(glyph)
+            if not icon:
+                self._destroy_icons()
+                raise RuntimeError("Unable to render the Segoe UI tray glyph: %s" % glyph)
+            self._owned_icons.append(icon)
+            self._icons[key] = icon
+
         self._hinstance = self._kernel32.GetModuleHandleW(None)
         self._taskbar_created = 0
         self._wndproc = _WNDPROC(self._window_proc)
@@ -103,13 +148,15 @@ class WindowsTray:
         wc.hInstance = self._hinstance
         wc.lpszClassName = self._class_name
         atom = self._user32.RegisterClassW(ctypes.byref(wc))
-        if not atom and ctypes.get_last_error() != 1410:  # class already registered
+        if not atom and ctypes.get_last_error() != 1410:
+            self._destroy_icons()
             raise ctypes.WinError(ctypes.get_last_error())
         self._hwnd = self._user32.CreateWindowExW(
             0, self._class_name, "HDR OSD", 0, 0, 0, 0, 0,
             None, None, self._hinstance, None,
         )
         if not self._hwnd:
+            self._destroy_icons()
             raise ctypes.WinError(ctypes.get_last_error())
         self._taskbar_created = self._user32.RegisterWindowMessageW("TaskbarCreated")
         self._nid = NOTIFYICONDATAW()
@@ -120,6 +167,8 @@ class WindowsTray:
         self._nid.uCallbackMessage = WM_APP_TRAY
         self._apply_icon_and_tip()
         if not self._shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid)):
+            self._user32.DestroyWindow(self._hwnd)
+            self._destroy_icons()
             raise ctypes.WinError(ctypes.get_last_error())
         self._added = True
 
@@ -158,35 +207,123 @@ class WindowsTray:
         self._user32.DestroyMenu.restype = ctypes.c_int
         self._user32.DestroyWindow.argtypes = [P]
         self._user32.DestroyWindow.restype = ctypes.c_int
-        self._user32.LoadIconW.argtypes = [P, P]
-        self._user32.LoadIconW.restype = P
-        self._user32.LoadImageW.argtypes = [P, ctypes.c_wchar_p, UINT, INT, INT, UINT]
-        self._user32.LoadImageW.restype = P
         self._user32.DestroyIcon.argtypes = [P]
         self._user32.DestroyIcon.restype = ctypes.c_int
+        self._user32.GetSysColor.argtypes = [INT]
+        self._user32.GetSysColor.restype = DWORD
+        self._user32.DrawTextW.argtypes = [P, ctypes.c_wchar_p, INT,
+                                           ctypes.POINTER(RECT), UINT]
+        self._user32.DrawTextW.restype = INT
+        self._user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
+        self._user32.CreateIconIndirect.restype = P
         self._shell32.Shell_NotifyIconW.argtypes = [DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
         self._shell32.Shell_NotifyIconW.restype = ctypes.c_int
 
-    def _load_icons(self):
-        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-        icons, owned = {}, []
-        for key, filename, fallback in (
-            ("sdr", "sdr.ico", IDI_INFORMATION),
-            ("hdr", "hdr.ico", IDI_WARNING),
-            ("unknown", "unknown.ico", IDI_ERROR),
-        ):
-            path = os.path.join(base, filename)
-            icon = None
-            if os.path.isfile(path):
-                icon = self._user32.LoadImageW(
-                    None, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
-                )
-                if icon:
-                    owned.append(icon)
-            if not icon:
-                icon = self._user32.LoadIconW(None, ctypes.c_void_p(fallback))
-            icons[key] = icon
-        return icons, owned
+        self._gdi32.CreateCompatibleDC.argtypes = [P]
+        self._gdi32.CreateCompatibleDC.restype = P
+        self._gdi32.DeleteDC.argtypes = [P]
+        self._gdi32.DeleteDC.restype = ctypes.c_int
+        self._gdi32.CreateDIBSection.argtypes = [P, ctypes.POINTER(BITMAPINFO), UINT,
+                                                 ctypes.POINTER(P), P, DWORD]
+        self._gdi32.CreateDIBSection.restype = P
+        self._gdi32.SelectObject.argtypes = [P, P]
+        self._gdi32.SelectObject.restype = P
+        self._gdi32.DeleteObject.argtypes = [P]
+        self._gdi32.DeleteObject.restype = ctypes.c_int
+        self._gdi32.CreateBitmap.argtypes = [INT, INT, UINT, UINT, P]
+        self._gdi32.CreateBitmap.restype = P
+        self._gdi32.SetBkMode.argtypes = [P, INT]
+        self._gdi32.SetBkMode.restype = INT
+        self._gdi32.SetTextColor.argtypes = [P, DWORD]
+        self._gdi32.SetTextColor.restype = DWORD
+        self._gdi32.CreateFontW.argtypes = [INT, INT, INT, INT, INT, DWORD, DWORD, DWORD,
+            DWORD, DWORD, DWORD, DWORD, DWORD, ctypes.c_wchar_p]
+        self._gdi32.CreateFontW.restype = P
+
+    def _create_text_icon(self, glyph):
+        """Render a plain Segoe UI glyph on a transparent 32px icon canvas."""
+        dc = bitmap = mask = font = None
+        old_bitmap = old_font = None
+        try:
+            dc = self._gdi32.CreateCompatibleDC(None)
+            if not dc:
+                return None
+            info = BITMAPINFO()
+            info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            info.bmiHeader.biWidth = ICON_SIZE
+            info.bmiHeader.biHeight = -ICON_SIZE  # top-down DIB
+            info.bmiHeader.biPlanes = 1
+            info.bmiHeader.biBitCount = 32
+            info.bmiHeader.biCompression = BI_RGB
+            bits = HANDLE()
+            bitmap = self._gdi32.CreateDIBSection(
+                dc, ctypes.byref(info), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
+            )
+            if not bitmap or not bits:
+                return None
+
+            color_ref = int(self._user32.GetSysColor(COLOR_WINDOWTEXT))
+            target = (color_ref & 0xFF, (color_ref >> 8) & 0xFF, (color_ref >> 16) & 0xFF)
+            light_text = sum(target) >= 3 * 128
+            ctypes.memset(bits, 0 if light_text else 255, ICON_SIZE * ICON_SIZE * 4)
+
+            old_bitmap = self._gdi32.SelectObject(dc, bitmap)
+            font = self._gdi32.CreateFontW(
+                -25, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                ANTIALIASED_QUALITY, 0, FONT_FACE,
+            )
+            if not font:
+                return None
+            old_font = self._gdi32.SelectObject(dc, font)
+            self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
+            self._gdi32.SetTextColor(dc, color_ref)
+            rect = RECT(0, 0, ICON_SIZE, ICON_SIZE)
+            flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+            self._user32.DrawTextW(dc, glyph, 1, ctypes.byref(rect), flags)
+
+            pixels = (ctypes.c_ubyte * (ICON_SIZE * ICON_SIZE * 4)).from_address(bits.value)
+            target_avg = max(1.0, sum(target) / 3.0)
+            for i in range(0, len(pixels), 4):
+                blue, green, red = pixels[i], pixels[i + 1], pixels[i + 2]
+                avg = (red + green + blue) / 3.0
+                coverage = avg / target_avg if light_text else (255.0 - avg) / max(1.0, 255.0 - target_avg)
+                alpha = max(0.0, min(1.0, coverage))
+                pixels[i] = round(target[2] * alpha)
+                pixels[i + 1] = round(target[1] * alpha)
+                pixels[i + 2] = round(target[0] * alpha)
+                pixels[i + 3] = round(255 * alpha)
+
+            mask_bits = (ctypes.c_ubyte * (ICON_SIZE * ((ICON_SIZE + 15) // 16 * 2)))()
+            mask = self._gdi32.CreateBitmap(
+                ICON_SIZE, ICON_SIZE, 1, 1, ctypes.cast(mask_bits, HANDLE)
+            )
+            if not mask:
+                return None
+            icon_info = ICONINFO()
+            icon_info.fIcon = 1
+            icon_info.hbmMask = mask
+            icon_info.hbmColor = bitmap
+            return self._user32.CreateIconIndirect(ctypes.byref(icon_info))
+        except Exception:
+            return None
+        finally:
+            if old_font and dc:
+                self._gdi32.SelectObject(dc, old_font)
+            if old_bitmap and dc:
+                self._gdi32.SelectObject(dc, old_bitmap)
+            if font:
+                self._gdi32.DeleteObject(font)
+            if mask:
+                self._gdi32.DeleteObject(mask)
+            if bitmap:
+                self._gdi32.DeleteObject(bitmap)
+            if dc:
+                self._gdi32.DeleteDC(dc)
+
+    def _destroy_icons(self):
+        for icon in self._owned_icons:
+            self._user32.DestroyIcon(icon)
+        self._owned_icons.clear()
 
     def _icon_key(self):
         return self._mode if self._mode in ("sdr", "hdr") else "unknown"
@@ -199,9 +336,9 @@ class WindowsTray:
         with self._lock:
             if self._closed:
                 return
-            status = str(status).replace("\n", " | ")[:127]
-            changed = status != self._status or kind != self._kind or mode != self._mode
-            self._status, self._kind, self._mode = status, kind, mode
+            status = str(status).replace("\n", " ")[:127]
+            changed = status != self._status or mode != self._mode
+            self._status, self._mode = status, mode
             if not changed or not self._added:
                 return
             self._apply_icon_and_tip()
@@ -213,7 +350,7 @@ class WindowsTray:
         menu = self._user32.CreatePopupMenu()
         if not menu:
             return
-        self._user32.AppendMenuW(menu, MF_STRING, CMD_EXIT, "关闭")
+        self._user32.AppendMenuW(menu, MF_STRING, CMD_CLOSE, "关闭")
         point = POINT()
         self._user32.GetCursorPos(ctypes.byref(point))
         self._user32.SetForegroundWindow(self._hwnd)
@@ -221,7 +358,7 @@ class WindowsTray:
             menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self._hwnd, None
         )
         self._user32.DestroyMenu(menu)
-        if command == CMD_EXIT:
+        if command == CMD_CLOSE:
             self._user32.PostQuitMessage(0)
 
     def _window_proc(self, hwnd, message, wparam, lparam):
@@ -265,6 +402,4 @@ class WindowsTray:
         if self._hwnd:
             self._user32.DestroyWindow(self._hwnd)
             self._hwnd = None
-        for icon in self._owned_icons:
-            self._user32.DestroyIcon(icon)
-        self._owned_icons.clear()
+        self._destroy_icons()
