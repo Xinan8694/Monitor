@@ -40,10 +40,12 @@ MOD_ALT = 0x0001
 VK_UP = 0x0026
 VK_DOWN = 0x0028
 HOTKEY_STEP = 5
-ICON_SIZE = 32
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 FONT_FACE = "Segoe UI"
-FONT_SIZE = 14
-UNKNOWN_FONT_SIZE = 22
+FONT_SIZE_SCALE = 0.72
+FONT_WIDTH_SCALE = 0.57
+UNKNOWN_FONT_SIZE_SCALE = 0.95
 FONT_WEIGHT = 400
 ICON_TEXT_COLOR = 0x00FFFFFF
 DIB_RGB_COLORS = 0
@@ -121,12 +123,50 @@ def glyph_for_mode(mode):
     return {"sdr": "SDR", "hdr": "HDR"}.get(mode, "?")
 
 
+def icon_layout_for_metrics(small_width, small_height):
+    """Match Explorer's DPI-scaled small-icon canvas and fit the full mode label."""
+    width = max(16, int(small_width))
+    height = max(16, int(small_height))
+    font_size = max(9, min(round(height * FONT_SIZE_SCALE),
+                           round(width * FONT_WIDTH_SCALE)))
+    unknown_font_size = max(font_size + 2, round(height * UNKNOWN_FONT_SIZE_SCALE))
+    return width, height, font_size, unknown_font_size
+
+
+def _enable_per_monitor_dpi_awareness():
+    """Request physical-pixel metrics before creating the tray HWND or icons."""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        set_context = user32.SetProcessDpiAwarenessContext
+        set_context.argtypes = [HANDLE]
+        set_context.restype = ctypes.c_int
+        if set_context(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        set_awareness = shcore.SetProcessDpiAwareness
+        set_awareness.argtypes = [INT]
+        set_awareness.restype = LONG
+        if set_awareness(2) >= 0:  # S_OK and S_FALSE both indicate DPI awareness is set
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
+
 class WindowsTray:
     """Segoe UI tray labels, global brightness hotkeys, and an Exit-only menu."""
 
     def __init__(self):
         if sys.platform != "win32":
             raise OSError("Windows notification area is only available on Windows")
+        _enable_per_monitor_dpi_awareness()
         self._lock = threading.RLock()
         self._status = "?  分区控光:?  亮度:?"
         self._mode = None
@@ -140,6 +180,9 @@ class WindowsTray:
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         self._setup_api()
+        self._icon_width, self._icon_height, self._font_size, self._unknown_font_size = (
+            self._icon_layout_for_current_dpi()
+        )
         self._icons = {}
         self._owned_icons = []
         for key, glyph in (("sdr", "SDR"), ("hdr", "HDR"), ("unknown", "?")):
@@ -197,6 +240,15 @@ class WindowsTray:
         self._user32.RegisterClassW.restype = ctypes.c_uint16
         self._user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
         self._user32.RegisterWindowMessageW.restype = UINT
+        self._user32.GetSystemMetrics.argtypes = [INT]
+        self._user32.GetSystemMetrics.restype = INT
+        try:
+            self._user32.GetDpiForSystem.argtypes = []
+            self._user32.GetDpiForSystem.restype = UINT
+            self._user32.GetSystemMetricsForDpi.argtypes = [INT, UINT]
+            self._user32.GetSystemMetricsForDpi.restype = INT
+        except AttributeError:
+            pass
         self._user32.CreateWindowExW.argtypes = [DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p,
             DWORD, INT, INT, INT, INT, P, P, P, P]
         self._user32.CreateWindowExW.restype = P
@@ -259,8 +311,29 @@ class WindowsTray:
             DWORD, DWORD, DWORD, DWORD, DWORD, ctypes.c_wchar_p]
         self._gdi32.CreateFontW.restype = P
 
+    def _icon_layout_for_current_dpi(self):
+        dpi = 96
+        try:
+            dpi = int(self._user32.GetDpiForSystem()) or dpi
+        except (AttributeError, OSError):
+            pass
+        try:
+            get_metric_for_dpi = self._user32.GetSystemMetricsForDpi
+            small_width = int(get_metric_for_dpi(SM_CXSMICON, dpi))
+            small_height = int(get_metric_for_dpi(SM_CYSMICON, dpi))
+        except (AttributeError, OSError):
+            small_width = int(self._user32.GetSystemMetrics(SM_CXSMICON))
+            small_height = int(self._user32.GetSystemMetrics(SM_CYSMICON))
+        if small_width <= 0:
+            small_width = round(16 * dpi / 96)
+        if small_height <= 0:
+            small_height = round(16 * dpi / 96)
+        self._dpi = dpi
+        return icon_layout_for_metrics(small_width, small_height)
+
     def _create_text_icon(self, glyph):
-        """Render a centered white Segoe UI label on a transparent icon."""
+        """Render a DPI-scaled white Segoe UI label on a transparent wide icon."""
+        width, height = self._icon_width, self._icon_height
         dc = bitmap = mask = font = None
         old_bitmap = old_font = None
         try:
@@ -269,8 +342,8 @@ class WindowsTray:
                 return None
             info = BITMAPINFO()
             info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-            info.bmiHeader.biWidth = ICON_SIZE
-            info.bmiHeader.biHeight = -ICON_SIZE  # top-down DIB
+            info.bmiHeader.biWidth = width
+            info.bmiHeader.biHeight = -height  # top-down DIB
             info.bmiHeader.biPlanes = 1
             info.bmiHeader.biBitCount = 32
             info.bmiHeader.biCompression = BI_RGB
@@ -282,10 +355,10 @@ class WindowsTray:
                 return None
 
             color_ref = ICON_TEXT_COLOR
-            ctypes.memset(bits, 0, ICON_SIZE * ICON_SIZE * 4)
+            ctypes.memset(bits, 0, width * height * 4)
 
             old_bitmap = self._gdi32.SelectObject(dc, bitmap)
-            font_size = UNKNOWN_FONT_SIZE if glyph == "?" else FONT_SIZE
+            font_size = self._unknown_font_size if glyph == "?" else self._font_size
             font = self._gdi32.CreateFontW(
                 -font_size, 0, 0, 0, FONT_WEIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                 ANTIALIASED_QUALITY, 0, FONT_FACE,
@@ -295,19 +368,20 @@ class WindowsTray:
             old_font = self._gdi32.SelectObject(dc, font)
             self._gdi32.SetBkMode(dc, 1)  # TRANSPARENT
             self._gdi32.SetTextColor(dc, color_ref)
-            rect = RECT(0, 0, ICON_SIZE, ICON_SIZE)
+            rect = RECT(0, 0, width, height)
             flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
             self._user32.DrawTextW(dc, glyph, len(glyph), ctypes.byref(rect), flags)
 
-            pixels = (ctypes.c_ubyte * (ICON_SIZE * ICON_SIZE * 4)).from_address(bits.value)
+            pixels = (ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)
             for i in range(0, len(pixels), 4):
                 alpha = max(pixels[i], pixels[i + 1], pixels[i + 2])
                 pixels[i] = pixels[i + 1] = pixels[i + 2] = alpha
                 pixels[i + 3] = alpha
 
-            mask_bits = (ctypes.c_ubyte * (ICON_SIZE * ((ICON_SIZE + 15) // 16 * 2)))()
+            mask_stride = ((width + 15) // 16) * 2
+            mask_bits = (ctypes.c_ubyte * (height * mask_stride))()
             mask = self._gdi32.CreateBitmap(
-                ICON_SIZE, ICON_SIZE, 1, 1, ctypes.cast(mask_bits, HANDLE)
+                width, height, 1, 1, ctypes.cast(mask_bits, HANDLE)
             )
             if not mask:
                 return None
