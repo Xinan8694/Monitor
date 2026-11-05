@@ -89,8 +89,8 @@ class MODE(ctypes.Structure):   # 只占位，64 字节
     _fields_ = [("type", U32), ("id", U32), ("adapter", LUID), ("pad", ctypes.c_ubyte * 48)]
 
 
-def read_hdr():
-    """返回 True/False；读不到或目标屏不确定返回 None。"""
+def _read_hdr_windows():
+    """Windows API 实现；读不到或目标屏不确定返回 None。"""
     if sys.platform != "win32":
         return None
     u = ctypes.windll.user32
@@ -117,6 +117,69 @@ def read_hdr():
         return found[0][1]
     hits = [h for path, h in found if MONITOR_MATCH in path]
     return hits[0] if len(hits) == 1 else None
+
+
+def read_hdr():
+    """Return True/False only for a successful, unambiguous read; unknown stays None."""
+    try:
+        return _read_hdr_windows()
+    except Exception:
+        return None
+
+
+class HDRTransitionGuard:
+    """Debounce HDR/SDR changes; never treat an unknown reading as SDR."""
+    def __init__(self, settle_seconds):
+        self.settle_seconds = settle_seconds
+        self.candidate = None
+        self.candidate_since = 0.0
+        self.confirmed = None
+        self.retry_at = 0.0
+        self.failures = 0
+
+    def observe(self, state, now):
+        if state is None:
+            self.candidate = None
+            self.candidate_since = now
+            return False
+        if state != self.candidate:
+            self.candidate = state
+            self.candidate_since = now
+            self.failures = 0
+            self.retry_at = 0.0
+        return (state != self.confirmed
+                and now - self.candidate_since >= self.settle_seconds
+                and now >= self.retry_at)
+
+    def mark_applied(self, state, now):
+        self.confirmed = state
+        self.candidate = state
+        self.candidate_since = now
+        self.failures = 0
+        self.retry_at = 0.0
+
+    def mark_failed(self, state, now):
+        self.confirmed = None
+        if state != self.candidate:
+            self.candidate = state
+            self.candidate_since = now
+            self.failures = 0
+        self.failures += 1
+        self.retry_at = now + min(4.0, 0.5 * (2 ** min(self.failures - 1, 3)))
+
+    def mark_changed_during_write(self, state, now):
+        # The just-written profile may now be stale, even if HDR later returned
+        # to the previously confirmed state. Force a fresh stable sync.
+        self.confirmed = None
+        self.candidate = state
+        self.candidate_since = now
+        self.failures = 0
+        self.retry_at = 0.0
+
+    def request_resync(self):
+        self.confirmed = None
+        self.retry_at = 0.0
+        self.failures = 0
 
 
 # ── ADB ────────────────────────────────────────────────────────────
@@ -361,7 +424,8 @@ def panel_run():
     auto_var = tk.BooleanVar(value=True)
     busy = {"value": False}
     closing = {"value": False}
-    runtime = {"deployed": False, "last_hdr": None, "last_status": 0.0}
+    runtime = {"deployed": False, "last_status": 0.0}
+    tracker = HDRTransitionGuard(SETTLE)
 
     outer = ttk.Frame(root, padding=16)
     outer.pack(fill="both", expand=True)
@@ -378,18 +442,17 @@ def panel_run():
         ttk.Label(row, text=label, width=16).pack(side="left")
         ttk.Label(row, textvariable=variable, font=("Segoe UI", 10, "bold")).pack(side="left", fill="x", expand=True)
 
-    ttk.Checkbutton(outer, text="Windows HDR 切换时自动同步", variable=auto_var,
-                    command=lambda: runtime.update(last_hdr=None)).pack(anchor="w", pady=(9, 4))
-    buttons = ttk.Frame(outer)
-    buttons.pack(fill="x")
-    refresh_btn = ttk.Button(buttons, text="读取实际状态")
-    refresh_btn.pack(side="left", padx=(0, 6))
-    sync_btn = ttk.Button(buttons, text="立即同步")
-    sync_btn.pack(side="left", padx=(0, 6))
-    exit_btn = ttk.Button(buttons, text="退出并清理")
-    exit_btn.pack(side="left")
+    def toggle_auto():
+        if auto_var.get():
+            tracker.request_resync()
+
+    auto_check = ttk.Checkbutton(outer, text="Windows HDR 切换时自动同步", variable=auto_var,
+                                 command=toggle_auto)
+    auto_check.pack(anchor="w", pady=(9, 4))
+    exit_btn = ttk.Button(outer, text="退出并清理")
+    exit_btn.pack(anchor="w")
     ttk.Label(outer, textvariable=action_var, foreground="#555", wraplength=430).pack(anchor="w", pady=(8, 0))
-    ttk.Label(outer, text="HDR 色域“自动”(0)由显示器固件按输入信号决定，不是固定 sRGB/AdobeRGB。核验读取 MTK 实际寄存器。",
+    ttk.Label(outer, text="HDR 色域“自动”(0)由固件按输入信号决定；状态不明时不会写入。寄存器不匹配会自动重试。",
               foreground="#666", wraplength=490).pack(anchor="w", pady=(4, 0))
 
     def show_snapshot(snapshot):
@@ -436,9 +499,7 @@ def panel_run():
 
     def set_busy(value, message=None):
         busy["value"] = value
-        state = "disabled" if value else "normal"
-        refresh_btn.configure(state=state)
-        sync_btn.configure(state=state)
+        auto_check.configure(state="disabled" if value else "normal")
         if message:
             action_var.set(message)
 
@@ -450,7 +511,12 @@ def panel_run():
             try:
                 result = job()
             except Exception as exc:
-                result = {"hdr": None, "adb": "状态异常", "color": None,
+                failed_at = time.monotonic()
+                failed_state = read_hdr()
+                if failed_state is not None:
+                    tracker.mark_failed(failed_state, failed_at)
+                runtime["last_status"] = failed_at
+                result = {"hdr": failed_state, "adb": "状态异常", "color": None,
                           "dimming": None, "message": "%s: %s" % (type(exc).__name__, exc)}
             if closing["value"]:
                 return
@@ -460,32 +526,11 @@ def panel_run():
                 pass
         threading.Thread(target=worker, daemon=True).start()
 
-    def refresh_status():
-        def job():
-            hdr = read_hdr()
-            snapshot = collect_snapshot(hdr)
-            runtime["last_status"] = time.monotonic()
-            return snapshot
-        run_job(job, show_snapshot)
-
-    def sync_now():
-        def job():
-            hdr = read_hdr()
-            if hdr is None:
-                return {"hdr": None, "adb": "未核验", "color": None, "dimming": None,
-                        "message": "读不到 Windows HDR 状态，未执行写入"}
-            cs, ld = HDR if hdr else SDR
-            ok, deployed = apply(cs, ld, runtime["deployed"])
-            runtime["deployed"] = deployed
-            runtime["last_hdr"] = hdr
-            snapshot = collect_snapshot(hdr)
-            runtime["last_status"] = time.monotonic()
-            snapshot["message"] = "同步与寄存器回读成功" if ok else "写入后寄存器未达到目标；请看上方核验值"
-            return snapshot
-        run_job(job, show_snapshot)
-
-    refresh_btn.configure(command=refresh_status)
-    sync_btn.configure(command=sync_now)
+    def profile_matches(snapshot, hdr):
+        if hdr is None:
+            return False
+        expected_cs, expected_ld = HDR if hdr else SDR
+        return (snapshot.get("color"), snapshot.get("dimming")) == (expected_cs, expected_ld)
 
     def poll():
         if closing["value"]:
@@ -495,23 +540,49 @@ def panel_run():
                 hdr = read_hdr()
             except Exception:
                 hdr = None
-            auto_enabled = auto_var.get()
-            hdr_changed = auto_enabled and hdr is not None and hdr != runtime["last_hdr"]
-            status_due = time.monotonic() - runtime["last_status"] >= STATUS_REFRESH_SEC
-            if hdr_changed or status_due:
+            now = time.monotonic()
+            sync_due = auto_var.get() and tracker.observe(hdr, now)
+            status_due = now - runtime["last_status"] >= STATUS_REFRESH_SEC
+            if sync_due or status_due:
+                auto_enabled = auto_var.get()
+                requested_hdr = hdr
+
                 def job():
                     note = "状态已读取"
-                    if hdr_changed:
-                        time.sleep(SETTLE)
-                        cs, ld = HDR if hdr else SDR
-                        ok, deployed = apply(cs, ld, runtime["deployed"])
-                        runtime["deployed"] = deployed
-                        runtime["last_hdr"] = hdr
-                        note = "HDR 状态变化：" + ("已同步" if ok else "同步未确认，请看寄存器回读")
-                    snapshot = collect_snapshot(hdr)
+                    if sync_due:
+                        # Recheck just before writing: cancel a stale transition if
+                        # Windows HDR changed during the debounce window.
+                        current = read_hdr()
+                        if current != requested_hdr:
+                            tracker.observe(current, time.monotonic())
+                            snapshot = collect_snapshot(current)
+                            note = "状态在同步前又变化，已取消过期写入"
+                        else:
+                            cs, ld = HDR if requested_hdr else SDR
+                            ok, deployed = apply(cs, ld, runtime["deployed"])
+                            runtime["deployed"] = deployed
+                            current = read_hdr()
+                            snapshot = collect_snapshot(current)
+                            completed_at = time.monotonic()
+                            if current != requested_hdr:
+                                tracker.mark_changed_during_write(current, completed_at)
+                                note = "同步期间 HDR 又变化；等待新状态稳定后重试"
+                            elif ok and profile_matches(snapshot, requested_hdr):
+                                tracker.mark_applied(requested_hdr, completed_at)
+                                note = "HDR 状态已同步并通过寄存器核验"
+                            else:
+                                tracker.mark_failed(requested_hdr, completed_at)
+                                note = "寄存器未达到目标；将退避重试"
+                    else:
+                        current = read_hdr()
+                        snapshot = collect_snapshot(current)
+                        if auto_enabled and current is not None and not profile_matches(snapshot, current):
+                            tracker.mark_failed(current, time.monotonic())
+                            note = "实际寄存器与目标不一致；将自动重试"
                     runtime["last_status"] = time.monotonic()
                     snapshot["message"] = note if note != "状态已读取" else snapshot.get("message", note)
                     return snapshot
+
                 run_job(job, show_snapshot)
         root.after(HDR_POLL_MS, poll)
 
