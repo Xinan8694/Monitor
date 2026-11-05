@@ -105,7 +105,9 @@ def read_hdr():
         c = COLOR()
         c.header.type, c.header.size = 9, ctypes.sizeof(COLOR)
         c.header.adapter, c.header.id = p.adapter, p.id
-        hdr = bool(c.value & 2) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
+        # DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO flags: bit 1 means supported,
+        # bit 2 means currently enabled. We need the latter to follow the HDR toggle.
+        hdr = bool(c.value & 4) if u.DisplayConfigGetDeviceInfo(ctypes.byref(c)) == 0 else None
         found.append((path, hdr))
     if len(found) == 1:
         return found[0][1]
