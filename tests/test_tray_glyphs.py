@@ -15,8 +15,12 @@ class TrayGlyphTests(unittest.TestCase):
     def test_uses_windows_ui_font_and_white_text(self):
         self.assertEqual(tray_icon.FONT_FACE, "Segoe UI")
         self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
-        self.assertEqual((tray_icon.FONT_SIZE, tray_icon.UNKNOWN_FONT_SIZE), (14, 22))
+        self.assertEqual((tray_icon.FONT_SIZE_SCALE, tray_icon.FONT_WIDTH_SCALE), (0.72, 0.57))
+        self.assertEqual(tray_icon.UNKNOWN_FONT_SIZE_SCALE, 0.95)
         self.assertEqual(tray_icon.FONT_WEIGHT, 400)
+        self.assertEqual(tray_icon.icon_layout_for_metrics(16, 16), (16, 16, 9, 15))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(24, 24), (24, 24, 14, 23))
+        self.assertEqual(tray_icon.icon_layout_for_metrics(32, 32), (32, 32, 18, 30))
 
     def test_global_hotkeys_are_alt_arrows_with_five_point_steps(self):
         self.assertEqual(tray_icon.MOD_ALT, 0x0001)
