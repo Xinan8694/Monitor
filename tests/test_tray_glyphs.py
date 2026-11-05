@@ -35,6 +35,19 @@ class TrayGlyphTests(unittest.TestCase):
         self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (5, 17))
         self.assertTrue(all(pixels[i] == pixels[i + 3] for i in range(0, len(pixels), 4)))
 
+    def test_mode_label_can_fill_24_pixel_canvas(self):
+        width = height = 24
+        pixels = bytearray(width * height * 4)
+        for y in range(7, 18):
+            for x in range(3, 21):
+                i = (y * width + x) * 4
+                pixels[i:i + 3] = b"\xff\xff\xff"
+        tray_icon.normalize_label_pixels(pixels, width, height, fill_width=True)
+        visible = [(x, y) for y in range(height) for x in range(width)
+                   if pixels[(y * width + x) * 4 + 3] >= 32]
+        self.assertEqual((min(x for x, y in visible), max(x for x, y in visible)), (0, 23))
+        self.assertEqual((min(y for x, y in visible), max(y for x, y in visible)), (5, 17))
+
     def test_empty_ink_is_safe(self):
         pixels = bytearray(24 * 24 * 4)
         tray_icon.normalize_label_pixels(pixels, 24, 24)

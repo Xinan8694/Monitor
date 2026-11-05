@@ -145,11 +145,12 @@ def icon_layout_for_metrics(small_width, small_height):
     return width, height, font_size, unknown_font_size
 
 
-def normalize_label_pixels(pixels, width, height):
+def normalize_label_pixels(pixels, width, height, fill_width=False):
     """Center visible ink and target ENG's roughly 13/24 pixel height at 150%.
 
     GDI font cell metrics include leading and vary by glyph. Measure the actual
-    rasterized ink instead; only expand vertically, keeping the original width.
+    rasterized ink instead. Mode labels can fill the available icon width;
+    the question mark keeps its normal proportions.
     """
     source = bytes(pixels)
     rows = [y for y in range(height) if any(
@@ -159,6 +160,12 @@ def normalize_label_pixels(pixels, width, height):
     if not rows:
         return
     top, bottom = rows[0], rows[-1]
+    columns = [x for x in range(width) if any(
+        max(source[(y * width + x) * 4:(y * width + x) * 4 + 3]) >= 32
+        for y in range(top, bottom + 1)
+    )]
+    left, right = columns[0], columns[-1]
+    ink_width = right - left + 1
     ink_height = bottom - top + 1
     target = min(height, max(ink_height, round(height * 13 / 24)))
     dest_top = (height - target) // 2
@@ -171,9 +178,18 @@ def normalize_label_pixels(pixels, width, height):
         y1 = min(bottom, y0 + 1)
         fraction = src_y - y0
         for x in range(width):
-            i0, i1 = (y0 * width + x) * 4, (y1 * width + x) * 4
-            value = round(max(source[i0:i0 + 3]) * (1 - fraction)
-                          + max(source[i1:i1 + 3]) * fraction)
+            src_x = (left + (x + 0.5) * ink_width / width - 0.5
+                     if fill_width else x)
+            src_x = max(left, min(right, src_x)) if fill_width else src_x
+            x0 = int(src_x)
+            x1 = min(width - 1, x0 + 1)
+            fx = src_x - x0
+            def intensity(y, col):
+                i = (y * width + col) * 4
+                return max(source[i:i + 3])
+            upper = intensity(y0, x0) * (1 - fx) + intensity(y0, x1) * fx
+            lower = intensity(y1, x0) * (1 - fx) + intensity(y1, x1) * fx
+            value = round(upper * (1 - fraction) + lower * fraction)
             out = ((dest_top + dy) * width + x) * 4
             pixels[out:out + 4] = bytes((value, value, value, value))
 
@@ -468,7 +484,7 @@ class WindowsTray:
 
             self._gdi32.GdiFlush()
             pixels = (ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)
-            normalize_label_pixels(pixels, width, height)
+            normalize_label_pixels(pixels, width, height, fill_width=(glyph != "?"))
 
             mask_stride = ((width + 15) // 16) * 2
             mask_bits = (ctypes.c_ubyte * (height * mask_stride))()
