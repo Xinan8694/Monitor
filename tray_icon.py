@@ -218,6 +218,8 @@ class WindowsTray:
         _enable_per_monitor_dpi_awareness()
         self._lock = threading.RLock()
         self._notify_lock = threading.Lock()
+        self._tip_event = threading.Event()
+        self._brightness_preview = None
         self._status = "?  分区控光:?  亮度:?"
         self._mode = None
         self._brightness_step_callback = None
@@ -285,6 +287,8 @@ class WindowsTray:
             self._destroy_icons()
             raise ctypes.WinError(ctypes.get_last_error())
         self._added = True
+        self._tip_thread = threading.Thread(target=self._tip_worker, name="Tray tooltip", daemon=True)
+        self._tip_thread.start()
         for hotkey_id, key, delta in (
             (HOTKEY_UP, VK_UP, HOTKEY_STEP),
             (HOTKEY_DOWN, VK_DOWN, -HOTKEY_STEP),
@@ -348,6 +352,8 @@ class WindowsTray:
         self._user32.SetTimer.restype = ctypes.c_size_t
         self._user32.KillTimer.argtypes = [P, ctypes.c_size_t]
         self._user32.KillTimer.restype = ctypes.c_int
+        self._user32.IsWindowVisible.argtypes = [P]
+        self._user32.IsWindowVisible.restype = ctypes.c_int
         self._user32.ShowWindow.argtypes = [P, INT]
         self._user32.ShowWindow.restype = ctypes.c_int
         self._user32.SetWindowPos.argtypes = [P, P, INT, INT, INT, INT, UINT]
@@ -587,6 +593,8 @@ class WindowsTray:
                 if self._closed:
                     return
                 status = str(status).replace("\n", " ")[:127]
+                if getattr(self, "_brightness_preview", None) is not None:
+                    status = self._status_with_brightness(status, self._brightness_preview)
                 changed = status != self._status or mode != self._mode
                 self._status, self._mode = status, mode
                 if changed and self._added:
@@ -597,22 +605,55 @@ class WindowsTray:
             if notification is not None:
                 self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(notification))
 
+    @staticmethod
+    def _status_with_brightness(status, value):
+        prefix, separator, _ = status.rpartition("亮度:")
+        return (prefix + separator + str(value))[:127] if separator else status
+
+    def _tip_worker(self):
+        """Coalesce tooltip changes off the hotkey/UI and device threads."""
+        while True:
+            self._tip_event.wait()
+            self._tip_event.clear()
+            with self._notify_lock:
+                with self._lock:
+                    if self._closed:
+                        return
+                    if not self._added:
+                        continue
+                    self._apply_icon_and_tip()
+                    self._nid.uFlags = NIF_TIP
+                    notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
+                    self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(notification))
+
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback
 
     def show_brightness(self, value=None, state="failed"):
-        """Queue a HUD update on the window thread, without waiting for device I/O."""
-        code = {"target": 0, "confirmed": 1, "failed": 2}.get(state, 2)
-        if code in (0, 1) and (isinstance(value, bool) or not isinstance(value, int)
-                          or not 1 <= value <= 100):
+        """Queue the HUD and asynchronously update its matching tray tooltip."""
+        code = {"target": 0, "confirmed": 1, "failed": 2, "confirmed_silent": 3}.get(state, 2)
+        if code in (0, 1, 3) and (isinstance(value, bool) or not isinstance(value, int)
+                                   or not 1 <= value <= 100):
             code = 2
         with self._lock:
             if not self._closed and self._hwnd:
+                self._brightness_preview = value if code == 0 else None
+                shown = value if code in (0, 1, 3) else "?"
+                self._status = self._status_with_brightness(self._status, shown)
+                self._tip_event.set()
                 self._user32.PostMessageW(self._hwnd, WM_APP_BRIGHTNESS, code,
-                                          value if code in (0, 1) else 0)
+                                          value if code in (0, 1, 3) else 0)
 
     def _show_brightness_hud(self, code, value):
         if not self._hud_class_registered:
+            return
+        if code == 3:
+            # Confirmation updates an existing HUD but never reopens or extends it.
+            if self._hud_hwnd and self._user32.IsWindowVisible(self._hud_hwnd):
+                self._hud_state = "confirmed"
+                self._hud_value = value if 1 <= value <= 100 else None
+                self._user32.InvalidateRect(self._hud_hwnd, None, True)
             return
         if not self._hud_hwnd:
             # Tool window, topmost, click-through and no activation.
@@ -755,6 +796,7 @@ class WindowsTray:
             if self._closed:
                 return
             self._closed = True
+            self._tip_event.set()
         if self._hwnd:
             for hotkey_id in tuple(self._hotkeys):
                 self._user32.UnregisterHotKey(self._hwnd, hotkey_id)

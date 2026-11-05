@@ -82,7 +82,7 @@ class MonitorAgentTests(unittest.TestCase):
         with patch("hdrosd.step_backlight", return_value=(True, True, 47)), \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
-        self.assertEqual(self.tray.hud_updates[-1], (47, "confirmed"))
+        self.assertEqual(self.tray.hud_updates[-1], (47, "confirmed_silent"))
         self.agent.request_brightness_step(5)
         with patch("hdrosd.step_backlight", return_value=(False, True, 47)), \
              patch("hdrosd.read_hdr", return_value=False):
@@ -98,6 +98,21 @@ class MonitorAgentTests(unittest.TestCase):
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
         self.assertEqual(self.tray.hud_updates[-1], (52, "target"))
+
+    def test_cancelled_queued_steps_clear_the_preview(self):
+        self.agent.request_brightness_step(5)
+        self.agent.request_brightness_step(-5)
+        self.assertEqual(self.agent._pending_brightness_steps, 0)
+        self.assertIsNone(self.agent._brightness_target)
+        self.assertEqual(self.tray.hud_updates[-1], (42, "confirmed_silent"))
+
+    def test_unknown_initial_value_shows_first_confirmed_hud(self):
+        self.agent.snapshot["brightness"] = None
+        self.agent.request_brightness_step(5)
+        with patch("hdrosd.step_backlight", return_value=(True, True, 47)), \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertEqual(self.tray.hud_updates[-1], (47, "confirmed"))
 
     def test_hud_target_is_immediate_and_clamped(self):
         self.agent.snapshot["brightness"] = 97
@@ -177,7 +192,7 @@ class MonitorAgentTests(unittest.TestCase):
                 worker.join(1)
             self.assertFalse(worker.is_alive())
         step.assert_called_once_with(10, False, True, 42)
-        self.assertEqual(self.tray.hud_updates[-1], (52, "confirmed"))
+        self.assertEqual(self.tray.hud_updates[-1], (52, "confirmed_silent"))
 
     def test_step_backlight_reads_actual_register_then_writes_only_backlight(self):
         with patch("hdrosd.connect", return_value=True), \

@@ -645,6 +645,8 @@ class MonitorAgent:
         self._brightness_thread = None
         self._brightness_target = None
         self._brightness_queued_at = None
+        self._brightness_hud_shown = False
+        self._brightness_inflight = False
 
     def request_brightness_step(self, delta):
         """Queue a five-point hotkey step and wake the dedicated worker immediately."""
@@ -662,6 +664,15 @@ class MonitorAgent:
                     and BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
                 self._brightness_target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
                 self._show_brightness_hud(self._brightness_target, "target")
+                self._brightness_hud_shown = True
+            if not self._pending_brightness_steps and not self._brightness_inflight:
+                # Opposite queued steps cancelled before any device write.
+                self._brightness_target = None
+                self._brightness_hud_shown = False
+                actual = self.snapshot.get("brightness")
+                if (not isinstance(actual, bool) and isinstance(actual, int)
+                        and BACKLIGHT_MIN <= actual <= BACKLIGHT_MAX):
+                    self._show_brightness_hud(actual, "confirmed_silent")
             self._brightness_condition.notify()
         return True
 
@@ -679,6 +690,7 @@ class MonitorAgent:
             if not delta or now < self._brightness_due:
                 return
             self._pending_brightness_steps = 0
+            self._brightness_inflight = True
             queued_at = self._brightness_queued_at
             self._brightness_queued_at = None
         ok, actual = False, None
@@ -711,10 +723,12 @@ class MonitorAgent:
             log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
         # Do not let an older completion replace a newer requested target.
         with self._brightness_lock:
+            self._brightness_inflight = False
             if not self._pending_brightness_steps:
                 self._brightness_target = None
-                self._show_brightness_hud(actual if ok else None,
-                                          "confirmed" if ok else "failed")
+                state = ("confirmed_silent" if self._brightness_hud_shown else "confirmed") if ok else "failed"
+                self._brightness_hud_shown = False
+                self._show_brightness_hud(actual if ok else None, state)
             elif not ok:
                 # A later request will be recalculated from the next real read.
                 self._brightness_target = None

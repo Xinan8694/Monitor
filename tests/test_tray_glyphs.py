@@ -80,6 +80,8 @@ class TrayGlyphTests(unittest.TestCase):
         tray._lock = threading.RLock()
         tray._closed = False
         tray._hwnd = 123
+        tray._status = "SDR  分区控光:关  亮度:42"
+        tray._tip_event = Mock()
         tray._user32 = Mock()
         tray.show_brightness(50, "target")
         tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 0, 50)
@@ -92,12 +94,76 @@ class TrayGlyphTests(unittest.TestCase):
         tray.show_brightness(55, "confirmed")
         tray._user32.PostMessageW.assert_not_called()
 
+    def test_brightness_preview_survives_background_status_refresh(self):
+        tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+        tray._lock, tray._notify_lock = threading.RLock(), threading.Lock()
+        tray._closed, tray._added, tray._hwnd = False, True, 123
+        tray._status, tray._mode = "SDR  分区控光:关  亮度:42", "sdr"
+        tray._nid = tray_icon.NOTIFYICONDATAW()
+        tray._icons = {"sdr": 1, "hdr": 2, "unknown": 3}
+        tray._tip_event = Mock()
+        tray._shell32, tray._user32 = Mock(), Mock()
+        tray.show_brightness(47, "target")
+        self.assertEqual(tray._status, "SDR  分区控光:关  亮度:47")
+        tray.update("HDR  分区控光:高  亮度:42", "ok", "hdr")
+        self.assertEqual(tray._nid.szTip, "HDR  分区控光:高  亮度:47")
+        tray.show_brightness(46, "confirmed_silent")
+        self.assertIsNone(tray._brightness_preview)
+        self.assertEqual(tray._status, "HDR  分区控光:高  亮度:46")
+        tray._tip_event.set.assert_called()
+
+    def test_preview_is_published_and_worker_stops_on_close(self):
+        tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+        tray._lock, tray._notify_lock = threading.RLock(), threading.Lock()
+        tray._closed, tray._added, tray._hwnd = False, True, 123
+        tray._status, tray._mode = "SDR  分区控光:关  亮度:42", "sdr"
+        tray._nid = tray_icon.NOTIFYICONDATAW()
+        tray._icons = {"sdr": 1, "hdr": 2, "unknown": 3}
+        tray._tip_event = threading.Event()
+        tray._shell32, tray._user32 = Mock(), Mock()
+        sent = threading.Event()
+        tips = []
+        def notify(op, ptr):
+            tips.append(ptr._obj.szTip)
+            sent.set()
+        tray._shell32.Shell_NotifyIconW.side_effect = notify
+        worker = threading.Thread(target=tray._tip_worker)
+        worker.start()
+        try:
+            tray.show_brightness(47, "target")
+            self.assertTrue(sent.wait(1))
+            self.assertEqual(tips[-1], "SDR  分区控光:关  亮度:47")
+        finally:
+            with tray._lock:
+                tray._closed = True
+                tray._tip_event.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+
+    def test_silent_confirmation_does_not_reopen_or_extend_hud(self):
+        tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+        tray._hud_class_registered = True
+        tray._hud_hwnd = 123
+        tray._user32 = Mock()
+        tray._user32.IsWindowVisible.return_value = False
+        tray._show_brightness_hud(3, 55)
+        tray._user32.SetWindowPos.assert_not_called()
+        tray._user32.SetTimer.assert_not_called()
+        tray._user32.InvalidateRect.assert_not_called()
+        tray._user32.IsWindowVisible.return_value = True
+        tray._show_brightness_hud(3, 55)
+        self.assertEqual(tray._hud_value, 55)
+        tray._user32.InvalidateRect.assert_called_once()
+        tray._user32.SetWindowPos.assert_not_called()
+        tray._user32.SetTimer.assert_not_called()
+
     def test_hud_is_not_blocked_by_a_slow_tray_notification(self):
         tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
         tray._lock = threading.RLock()
         tray._notify_lock = threading.Lock()
         tray._closed, tray._added, tray._hwnd = False, True, 123
         tray._status, tray._mode = "?", None
+        tray._tip_event = Mock()
         tray._nid = tray_icon.NOTIFYICONDATAW()
         tray._icons = {"sdr": 1, "hdr": 2, "unknown": 3}
         tray._shell32, tray._user32 = Mock(), Mock()
