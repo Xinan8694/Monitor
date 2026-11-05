@@ -505,6 +505,8 @@ def enable_kill_on_close_job():
 _REGISTER_CS = "g_video__vid_gamut_mapping_mode"
 _REGISTER_LD = "g_video__vid_local_dimming"
 _REGISTER_BACKLIGHT = "g_disp__disp_back_light"
+BACKLIGHT_MIN = 1
+BACKLIGHT_MAX = 100
 _DIMMING_LABELS = {0: "关", 1: "低", 2: "中", 3: "高"}
 
 
@@ -530,6 +532,36 @@ def collect_monitor_snapshot(deployed):
             "brightness": actual.get(_REGISTER_BACKLIGHT)}, deployed
 
 
+def set_backlight(value, deployed):
+    """Set only the physical backlight register and verify its read-back value."""
+    if isinstance(value, bool) or not isinstance(value, int) or not BACKLIGHT_MIN <= value <= BACKLIGHT_MAX:
+        log("拒绝超出范围的背光值：%r" % (value,))
+        return False, deployed, None
+    if not connect():
+        log("设置背光失败：显示器 ADB 未连接")
+        return False, deployed, None
+    if not os.path.isfile(JAR):
+        log("设置背光失败：缺少 MtkDirectTool.jar")
+        return False, False, None
+    if not deployed:
+        deployed = deploy_jar()
+    if not deployed:
+        log("设置背光失败：MtkDirectTool.jar 部署失败")
+        return False, False, None
+
+    result = shell(jni(_REGISTER_BACKLIGHT, value), timeout=10)
+    if result.startswith("ERR "):
+        log("设置背光命令失败：%s" % result[:120])
+        return False, deployed, None
+    time.sleep(0.15)
+    actual = read_mtk_value(_REGISTER_BACKLIGHT)
+    if actual != value:
+        log("背光寄存器回读不匹配：实际=%s，目标=%d" % (actual, value))
+        return False, deployed, actual
+    log("背光寄存器确认：亮度=%d" % actual)
+    return True, deployed, actual
+
+
 class MonitorAgent:
     def __init__(self, tray):
         self.tray = tray
@@ -542,6 +574,32 @@ class MonitorAgent:
         self.next_connect = 0.0
         self.connection_failures = 0
         self.last_hdr = None
+        self._brightness_lock = threading.Lock()
+        self._pending_brightness = None
+        self._brightness_due = 0.0
+
+    def request_brightness(self, value):
+        """Debounce slider input and apply the latest valid value on the monitor thread."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False
+        if not BACKLIGHT_MIN <= value <= BACKLIGHT_MAX:
+            return False
+        with self._brightness_lock:
+            self._pending_brightness = value
+            self._brightness_due = time.monotonic() + 0.35
+        return True
+
+    def _apply_pending_brightness(self, now):
+        with self._brightness_lock:
+            if self._pending_brightness is None or now < self._brightness_due:
+                return
+            value = self._pending_brightness
+            self._pending_brightness = None
+        ok, self.deployed, actual = set_backlight(value, self.deployed)
+        self.snapshot["brightness"] = actual if actual is not None else None
+        if not ok:
+            log("手动设置背光未确认：目标=%d，实际=%s" % (value, actual))
+        self._publish(read_hdr())
 
     def start(self):
         self.thread = threading.Thread(target=self._run, name="HDR monitor", daemon=True)
@@ -559,7 +617,7 @@ class MonitorAgent:
         brightness_text = "?" if brightness is None else str(brightness)
         status = "%s  分区控光:%s  亮度:%s" % (mode_text, dimming, brightness_text)
         kind = "warn" if hdr is None or not snap.get("connected") else "ok"
-        self.tray.update(status, kind, mode)
+        self.tray.update(status, kind, mode, brightness)
 
 
     def _refresh(self, now):
@@ -629,6 +687,7 @@ class MonitorAgent:
             now = time.monotonic()
             if now >= self.next_refresh:
                 self._refresh(now)
+            self._apply_pending_brightness(time.monotonic())
             hdr = read_hdr()
             sync_due = self.tracker.observe(hdr, time.monotonic())
             if hdr is not None and hdr != self.last_hdr:
@@ -665,6 +724,7 @@ def tray_run():
         return 1
 
     agent = MonitorAgent(tray)
+    tray.set_brightness_callback(agent.request_brightness)
     agent.start()
     try:
         tray.run()

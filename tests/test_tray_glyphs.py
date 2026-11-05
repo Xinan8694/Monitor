@@ -13,6 +13,9 @@ class TrayGlyphTests(unittest.TestCase):
     def test_uses_white_microsoft_ui_font(self):
         self.assertEqual(tray_icon.FONT_FACE, "Microsoft YaHei UI")
         self.assertEqual(tray_icon.ICON_TEXT_COLOR, 0x00FFFFFF)
+        self.assertEqual(tray_icon.FONT_SIZE, 30)
+        self.assertEqual(tray_icon.FONT_WEIGHT, 600)
+        self.assertEqual((tray_icon.BRIGHTNESS_MIN, tray_icon.BRIGHTNESS_MAX), (1, 100))
 
 
 if __name__ == "__main__":
