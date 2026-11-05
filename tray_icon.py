@@ -217,6 +217,7 @@ class WindowsTray:
             raise OSError("Windows notification area is only available on Windows")
         _enable_per_monitor_dpi_awareness()
         self._lock = threading.RLock()
+        self._notify_lock = threading.Lock()
         self._status = "?  分区控光:?  亮度:?"
         self._mode = None
         self._brightness_step_callback = None
@@ -579,18 +580,22 @@ class WindowsTray:
         self._nid.szTip = self._status[:127]
 
     def update(self, status, kind="warn", mode=None):
-        """Update the tray tooltip and SDR/HDR icon after each state observation."""
-        with self._lock:
-            if self._closed:
-                return
-            status = str(status).replace("\n", " ")[:127]
-            changed = status != self._status or mode != self._mode
-            self._status, self._mode = status, mode
-            if changed and self._added:
-                self._apply_icon_and_tip()
-                self._nid.uFlags = NIF_ICON | NIF_TIP
-                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
-                self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        """Update the tooltip without holding the UI lock during the shell call."""
+        with self._notify_lock:
+            notification = None
+            with self._lock:
+                if self._closed:
+                    return
+                status = str(status).replace("\n", " ")[:127]
+                changed = status != self._status or mode != self._mode
+                self._status, self._mode = status, mode
+                if changed and self._added:
+                    self._apply_icon_and_tip()
+                    self._nid.uFlags = NIF_ICON | NIF_TIP
+                    notification = NOTIFYICONDATAW.from_buffer_copy(self._nid)
+                    self._nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            if notification is not None:
+                self._shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(notification))
 
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback
@@ -657,8 +662,8 @@ class WindowsTray:
         fill(rect, 0x00221F1D)
         margin = round(20 * scale)
         text_rect = RECT(margin, round(12 * scale), rect.right - margin, round(42 * scale))
-        label = (("亮度   %d%%  目标" if self._hud_state == "target" else "亮度   %d%%")
-                 % self._hud_value if self._hud_value is not None else "亮度   未确认")
+        label = ("亮度   %d%%" % self._hud_value
+                 if self._hud_value is not None else "亮度   未确认")
         font = self._gdi32.CreateFontW(-round(17 * scale), 0, 0, 0, 400, 0, 0, 0,
                                        DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE)
         old = self._gdi32.SelectObject(dc, font) if font else None

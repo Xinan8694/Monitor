@@ -605,10 +605,12 @@ def step_backlight(delta, deployed, known_connected=False, current=None):
         return True, deployed, current
 
     readback_command, readback_keys = _batch_read_shell_command((_REGISTER_BACKLIGHT,))
+    write_started = time.monotonic()
     result = shell(
         jni(_REGISTER_BACKLIGHT, target) + "; " + readback_command,
         timeout=10,
     )
+    log("快捷键背光写入及回读耗时：%.0fms" % ((time.monotonic() - write_started) * 1000))
     if result.startswith("ERR "):
         log("设置背光命令失败：%s" % result[:120])
         return False, deployed, None
@@ -642,12 +644,15 @@ class MonitorAgent:
         self._brightness_due = 0.0
         self._brightness_thread = None
         self._brightness_target = None
+        self._brightness_queued_at = None
 
     def request_brightness_step(self, delta):
         """Queue a five-point hotkey step and wake the dedicated worker immediately."""
         if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-5, 5):
             return False
         with self._brightness_condition:
+            if not self._pending_brightness_steps:
+                self._brightness_queued_at = time.monotonic()
             self._pending_brightness_steps += delta
             self._brightness_due = time.monotonic()
             current = self._brightness_target
@@ -674,15 +679,31 @@ class MonitorAgent:
             if not delta or now < self._brightness_due:
                 return
             self._pending_brightness_steps = 0
+            queued_at = self._brightness_queued_at
+            self._brightness_queued_at = None
         ok, actual = False, None
         started = time.monotonic()
+        if queued_at is not None:
+            log("快捷键等待工作线程：%.0fms" % ((started - queued_at) * 1000))
         try:
             with self._device_io_lock:
-                ok, self.deployed, actual = step_backlight(
-                    delta, self.deployed, bool(self.snapshot.get("connected")),
-                    self.snapshot.get("brightness")
-                )
-                self.snapshot["brightness"] = actual if actual is not None else None
+                lock_wait = time.monotonic() - started
+                # Coalesce keys that arrived while background device I/O held the lock.
+                with self._brightness_lock:
+                    delta += self._pending_brightness_steps
+                    self._pending_brightness_steps = 0
+                    self._brightness_queued_at = None
+                if delta:
+                    ok, self.deployed, actual = step_backlight(
+                        delta, self.deployed, bool(self.snapshot.get("connected")),
+                        self.snapshot.get("brightness")
+                    )
+                    self.snapshot["brightness"] = actual if actual is not None else None
+                else:
+                    actual = self.snapshot.get("brightness")
+                    ok = (not isinstance(actual, bool) and isinstance(actual, int)
+                          and BACKLIGHT_MIN <= actual <= BACKLIGHT_MAX)
+                log("快捷键等待设备锁：%.0fms" % (lock_wait * 1000))
         except Exception as exc:
             log("快捷键调节背光失败：%s" % exc)
         log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))

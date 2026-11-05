@@ -153,6 +153,32 @@ class MonitorAgentTests(unittest.TestCase):
         next_write.assert_called_once_with(5, True, True, 47)
         self.assertEqual(self.agent.snapshot["brightness"], 52)
 
+    def test_keypresses_while_waiting_for_device_lock_are_coalesced(self):
+        self.agent.request_brightness_step(5)
+        acquired = threading.Event()
+        class BlockingLock:
+            def __enter__(self):
+                acquired.set()
+                release.wait(1)
+            def __exit__(self, *args):
+                return False
+        release = threading.Event()
+        self.agent._device_io_lock = BlockingLock()
+        with patch("hdrosd.step_backlight", return_value=(True, True, 52)) as step, \
+             patch("hdrosd.read_hdr", return_value=False):
+            worker = threading.Thread(target=self.agent._apply_pending_brightness,
+                                      args=(self.agent._brightness_due + 1,))
+            worker.start()
+            try:
+                self.assertTrue(acquired.wait(1))
+                self.agent.request_brightness_step(5)
+            finally:
+                release.set()
+                worker.join(1)
+            self.assertFalse(worker.is_alive())
+        step.assert_called_once_with(10, False, True, 42)
+        self.assertEqual(self.tray.hud_updates[-1], (52, "confirmed"))
+
     def test_step_backlight_reads_actual_register_then_writes_only_backlight(self):
         with patch("hdrosd.connect", return_value=True), \
              patch("hdrosd.os.path.isfile", return_value=True), \

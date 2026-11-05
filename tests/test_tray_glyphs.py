@@ -92,6 +92,34 @@ class TrayGlyphTests(unittest.TestCase):
         tray.show_brightness(55, "confirmed")
         tray._user32.PostMessageW.assert_not_called()
 
+    def test_hud_is_not_blocked_by_a_slow_tray_notification(self):
+        tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
+        tray._lock = threading.RLock()
+        tray._notify_lock = threading.Lock()
+        tray._closed, tray._added, tray._hwnd = False, True, 123
+        tray._status, tray._mode = "?", None
+        tray._nid = tray_icon.NOTIFYICONDATAW()
+        tray._icons = {"sdr": 1, "hdr": 2, "unknown": 3}
+        tray._shell32, tray._user32 = Mock(), Mock()
+        entered, release, posted = threading.Event(), threading.Event(), threading.Event()
+        def slow_notify(*args):
+            entered.set()
+            release.wait(1)
+        tray._shell32.Shell_NotifyIconW.side_effect = slow_notify
+        tray._user32.PostMessageW.side_effect = lambda *args: posted.set()
+        worker = threading.Thread(target=tray.update, args=("SDR", "ok", "sdr"))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            caller = threading.Thread(target=tray.show_brightness, args=(55, "target"))
+            caller.start()
+            self.assertTrue(posted.wait(0.5))
+            caller.join(1)
+        finally:
+            release.set()
+            worker.join(1)
+        self.assertFalse(worker.is_alive())
+
     def test_global_hotkeys_are_alt_arrows_with_five_point_steps(self):
         self.assertEqual(tray_icon.MOD_ALT, 0x0001)
         self.assertEqual((tray_icon.VK_UP, tray_icon.VK_DOWN), (0x26, 0x28))
@@ -100,6 +128,7 @@ class TrayGlyphTests(unittest.TestCase):
     def test_update_refreshes_the_icon_for_sdr_and_hdr(self):
         tray = tray_icon.WindowsTray.__new__(tray_icon.WindowsTray)
         tray._lock = threading.RLock()
+        tray._notify_lock = threading.Lock()
         tray._closed = False
         tray._status = "?"
         tray._mode = None
