@@ -76,9 +76,9 @@ class MonitorAgentTests(unittest.TestCase):
         step.assert_called_once_with(5, False, True, 42)
         self.assertEqual(self.agent.snapshot["brightness"], 47)
 
-    def test_hud_shows_pending_then_confirmed_or_failed(self):
+    def test_hud_shows_target_then_confirmed_or_failed(self):
         self.agent.request_brightness_step(5)
-        self.assertEqual(self.tray.hud_updates[-1], (None, "pending"))
+        self.assertEqual(self.tray.hud_updates[-1], (47, "target"))
         with patch("hdrosd.step_backlight", return_value=(True, True, 47)), \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
@@ -89,7 +89,7 @@ class MonitorAgentTests(unittest.TestCase):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
         self.assertEqual(self.tray.hud_updates[-1], (None, "failed"))
 
-    def test_older_completion_does_not_replace_new_pending_hud(self):
+    def test_older_completion_does_not_replace_new_target_hud(self):
         self.agent.request_brightness_step(5)
         def write(delta, deployed, known_connected, current):
             self.agent.request_brightness_step(5)
@@ -97,7 +97,23 @@ class MonitorAgentTests(unittest.TestCase):
         with patch("hdrosd.step_backlight", side_effect=write), \
              patch("hdrosd.read_hdr", return_value=False):
             self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
-        self.assertEqual(self.tray.hud_updates[-1], (None, "pending"))
+        self.assertEqual(self.tray.hud_updates[-1], (52, "target"))
+
+    def test_hud_target_is_immediate_and_clamped(self):
+        self.agent.snapshot["brightness"] = 97
+        with patch("hdrosd.step_backlight", side_effect=AssertionError("must not block")):
+            self.agent.request_brightness_step(5)
+            self.agent.request_brightness_step(5)
+        self.assertEqual(self.tray.hud_updates, [(100, "target"), (100, "target")])
+
+    def test_unknown_brightness_never_fabricates_a_target(self):
+        self.agent.snapshot["brightness"] = None
+        self.agent.request_brightness_step(5)
+        self.assertEqual(self.tray.hud_updates, [])
+        with patch("hdrosd.step_backlight", return_value=(False, False, None)), \
+             patch("hdrosd.read_hdr", return_value=False):
+            self.agent._apply_pending_brightness(self.agent._brightness_due + 1)
+        self.assertEqual(self.tray.hud_updates, [(None, "failed")])
 
     def test_hotkey_worker_wakes_without_waiting_for_monitor_poll(self):
         applied = threading.Event()

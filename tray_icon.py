@@ -223,7 +223,7 @@ class WindowsTray:
         self._hotkeys = {}
         self._hud_hwnd = None
         self._hud_value = None
-        self._hud_state = "pending"
+        self._hud_state = "failed"
         self._hud_wndproc = _WNDPROC(self._hud_window_proc)
         self._added = False
         self._closed = False
@@ -595,16 +595,16 @@ class WindowsTray:
     def set_brightness_step_callback(self, callback):
         self._brightness_step_callback = callback
 
-    def show_brightness(self, value=None, state="pending"):
+    def show_brightness(self, value=None, state="failed"):
         """Queue a HUD update on the window thread, without waiting for device I/O."""
-        code = {"pending": 0, "confirmed": 1, "failed": 2}.get(state, 2)
-        if code == 1 and (isinstance(value, bool) or not isinstance(value, int)
+        code = {"target": 0, "confirmed": 1, "failed": 2}.get(state, 2)
+        if code in (0, 1) and (isinstance(value, bool) or not isinstance(value, int)
                           or not 1 <= value <= 100):
             code = 2
         with self._lock:
             if not self._closed and self._hwnd:
                 self._user32.PostMessageW(self._hwnd, WM_APP_BRIGHTNESS, code,
-                                          value if code == 1 else 0)
+                                          value if code in (0, 1) else 0)
 
     def _show_brightness_hud(self, code, value):
         if not self._hud_class_registered:
@@ -617,8 +617,8 @@ class WindowsTray:
             )
         if not self._hud_hwnd:
             return
-        self._hud_state = ("pending", "confirmed", "failed")[code] if code in (0, 1, 2) else "failed"
-        self._hud_value = value if self._hud_state == "confirmed" and 1 <= value <= 100 else None
+        self._hud_state = ("target", "confirmed", "failed")[code] if code in (0, 1, 2) else "failed"
+        self._hud_value = value if self._hud_state in ("target", "confirmed") and 1 <= value <= 100 else None
         scale = self._dpi / 96.0
         w, h = round(280 * scale), round(82 * scale)
         area = RECT()
@@ -657,8 +657,8 @@ class WindowsTray:
         fill(rect, 0x00221F1D)
         margin = round(20 * scale)
         text_rect = RECT(margin, round(12 * scale), rect.right - margin, round(42 * scale))
-        label = ("亮度   %d%%" % self._hud_value if self._hud_value is not None
-                 else "亮度   调整中…" if self._hud_state == "pending" else "亮度   未确认")
+        label = (("亮度   %d%%  目标" if self._hud_state == "target" else "亮度   %d%%")
+                 % self._hud_value if self._hud_value is not None else "亮度   未确认")
         font = self._gdi32.CreateFontW(-round(17 * scale), 0, 0, 0, 400, 0, 0, 0,
                                        DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, FONT_FACE)
         old = self._gdi32.SelectObject(dc, font) if font else None

@@ -81,8 +81,8 @@ class TrayGlyphTests(unittest.TestCase):
         tray._closed = False
         tray._hwnd = 123
         tray._user32 = Mock()
-        tray.show_brightness(None, "pending")
-        tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 0, 0)
+        tray.show_brightness(50, "target")
+        tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 0, 50)
         tray.show_brightness(55, "confirmed")
         tray._user32.PostMessageW.assert_called_with(123, tray_icon.WM_APP_BRIGHTNESS, 1, 55)
         tray.show_brightness(101, "confirmed")

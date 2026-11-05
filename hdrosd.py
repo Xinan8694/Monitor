@@ -302,8 +302,8 @@ def _batch_read_shell_command(keys):
     command = (
         "rm -f " + MTK_BATCH_RESULT + "; "
         + jni_command("batchGet", *safe_keys) + " >/dev/null; "
-        + "i=0; while [ $i -lt 20 ] && [ ! -f " + MTK_BATCH_RESULT
-        + " ]; do sleep 0.05; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
+        + "i=0; while [ $i -lt 50 ] && [ ! -f " + MTK_BATCH_RESULT
+        + " ]; do sleep 0.02; i=$((i+1)); done; cat " + MTK_BATCH_RESULT + " 2>/dev/null"
     )
     return command, safe_keys
 
@@ -641,6 +641,7 @@ class MonitorAgent:
         self._pending_brightness_steps = 0
         self._brightness_due = 0.0
         self._brightness_thread = None
+        self._brightness_target = None
 
     def request_brightness_step(self, delta):
         """Queue a five-point hotkey step and wake the dedicated worker immediately."""
@@ -649,7 +650,13 @@ class MonitorAgent:
         with self._brightness_condition:
             self._pending_brightness_steps += delta
             self._brightness_due = time.monotonic()
-            self._show_brightness_hud(None, "pending")
+            current = self._brightness_target
+            if current is None and self.snapshot.get("connected"):
+                current = self.snapshot.get("brightness")
+            if (not isinstance(current, bool) and isinstance(current, int)
+                    and BACKLIGHT_MIN <= current <= BACKLIGHT_MAX):
+                self._brightness_target = max(BACKLIGHT_MIN, min(BACKLIGHT_MAX, current + delta))
+                self._show_brightness_hud(self._brightness_target, "target")
             self._brightness_condition.notify()
         return True
 
@@ -681,11 +688,15 @@ class MonitorAgent:
         log("快捷键背光处理耗时：%.0fms" % ((time.monotonic() - started) * 1000))
         if not ok:
             log("手动设置背光未确认：步进=%+d，实际=%s" % (delta, actual))
-        # Do not let an older completed write replace a newer "pending" HUD.
+        # Do not let an older completion replace a newer requested target.
         with self._brightness_lock:
             if not self._pending_brightness_steps:
+                self._brightness_target = None
                 self._show_brightness_hud(actual if ok else None,
                                           "confirmed" if ok else "failed")
+            elif not ok:
+                # A later request will be recalculated from the next real read.
+                self._brightness_target = None
         self._publish(read_hdr())
 
     def _brightness_worker(self):
