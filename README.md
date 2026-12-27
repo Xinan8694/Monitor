@@ -16,4 +16,4 @@
 - **[双路 4K 160 Hz 透明叠加](docs/dual-input/README.md)**　黑底透明算法已离线验证，双路并发和屏内合成待实测。
 - **[低延迟 KVM](docs/dual-input/kvm.md)**　已模拟键鼠独立切换，原生 USB 切换能力和延迟待实测。
 
-[硬件调查](docs/dual-input/hardware.md) · [实机手册](docs/dual-input/field-guide.md) · [延迟测试](docs/dual-input/latency.md)
+[硬件调查](docs/dual-input/hardware.md) · [Merak 副路与键鼠深挖](docs/dual-input/deep-dive.md) · [实机手册](docs/dual-input/field-guide.md) · [延迟测试](docs/dual-input/latency.md)

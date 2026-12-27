@@ -2,7 +2,29 @@
 
 2026-12-27 · 未连接显示器。原有 [CSV](sample-data.csv) 复算结果 A 为 160、120、60、1，B 四组均为 60。以下是新增试验。
 
-## 运行方式
+## 新增复验　精确抠黑与采集差分
+
+[完整实验、设计与局限](deep-dive.md#hud) · [机器可读结果](hud-sparse-results.json) · [测试源码](../../tests/test_deep_dive.py)
+
+在仓库根目录执行。差分工具只需 Python 3.8+ 标准库。离线编码另需 NumPy。未装 NumPy 时，单元测试会跳过 4 项编码用例。全量压力实验显式运行，不占用日常回归时间。
+
+~~~sh
+python -B tools/dual_input/merak_delta.py self-test
+python -B -m unittest discover -s tests -p test_deep_dive.py
+python -B tools/dual_input/hud_sparse_bench.py --frames 160 --hz 160
+~~~
+
+本次在原有 110 项 Python 回归上新增 11 项，安装 NumPy 时共 121 项通过。重新执行原 native_check 与 Node/FFmpeg 录像测试，结果与下表相符。本次未重新构建 APK。下面的早期记录和阈值保留，便于对照。
+
+| 试验 | 结果 | 如何解读 |
+|---|---|---|
+| 4K RGB8 独立帧 | 160 帧逐像素还原无误，严格非黑保留 8,188,227 个，比阈值 8 多 313 个 | 以 0 表示透明，码值 1 仍保留。未传输 A 的像素 |
+| 逐行与矩形合并 | 总计 3,995,226 → 20,783 字节，合并后每帧 118–140 字节 | 仅适用于本组图样。按 160 Hz 折算 0.166264 Mbit/s，未计网络开销 |
+| 数字和灰阶圆环 | 160 帧矩形共 8,188,459 字节，逐帧 zlib 1 后 3,165,801 字节 | 复杂边缘使压缩率改变，库版本可能改变压缩字节数 |
+| 近黑噪点反例 | 单帧 82,435 个黑点变为蓝色码值 1，矩形数据 889,336 字节 | 单帧样本，不纳入前述 160 帧统计 |
+| 模拟 adb | 覆盖十六进制表、坏列、缺失和拒绝读取、危险属性排除、USB 树及端口角色 | 未调用真实硬件。差分值不能当作光学延迟或并发证明 |
+
+## 前期运行方式
 
 从仓库根目录运行。Python 测试使用标准库，native_check 需要 NumPy，录像回归使用 Node.js 和 FFmpeg。测试目录在 GitHub 源码 ZIP 中由原有 export-ignore 排除，运行回归时使用 Git 检出。
 

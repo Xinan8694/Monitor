@@ -1,0 +1,52 @@
+{
+  "shape": [
+    3840,
+    2160
+  ],
+  "frames": 160,
+  "assumed_hz": 160,
+  "pixels": 1327104000,
+  "original_kept_gt8": 8187914,
+  "strict_kept_nonblack": 8188227,
+  "strict_roundtrip_mismatches": 0,
+  "snapshots": {
+    "rows": {
+      "bytes_total": 3995226,
+      "bytes_min": 23823,
+      "bytes_max": 25154,
+      "mbps_if_repeated": 31.961808
+    },
+    "merged": {
+      "bytes_total": 20783,
+      "bytes_min": 118,
+      "bytes_max": 140,
+      "mbps_if_repeated": 0.166264
+    },
+    "merged_zlib1": {
+      "bytes_total": 15896,
+      "bytes_min": 90,
+      "bytes_max": 108,
+      "mbps_if_repeated": 0.127168
+    }
+  },
+  "digits_ring": {
+    "merged": {
+      "bytes_total": 8188459,
+      "bytes_min": 51004,
+      "bytes_max": 51334,
+      "mbps_if_repeated": 65.507672
+    },
+    "merged_zlib1": {
+      "bytes_total": 3165801,
+      "bytes_min": 19647,
+      "bytes_max": 19932,
+      "mbps_if_repeated": 25.326408
+    }
+  },
+  "noisy_single_frame": {
+    "changed": 82435,
+    "merged": 889336,
+    "merged_zlib1": 317901
+  },
+  "warning": "Synthetic snapshot bytes only. No real-time, transport, display or USB test."
+}

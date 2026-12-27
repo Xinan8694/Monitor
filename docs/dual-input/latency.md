@@ -17,6 +17,10 @@
 
 160 Hz 的一帧是 6.25 ms。即便每秒确实更新了 160 帧，也可能整条路径多缓存一帧。因此同时用[帧号检测](field-guide.md)和下面的响应测试。优先选没有丢输入、主机帧率保持、延迟分布最接近直连的路径。差异处在采样精度或重复试验波动内时，记为暂时无法分辨。
 
+### 保护全屏基线
+
+先做 [F0、F1、F2、F4](field-guide.md#delta) 的分组对照。split 先缩小 A，单独用于检查并发。把实际视频面尺寸、读写距离和同步状态作为解释变量。[旧版延迟查询](deep-dive.md#latency)存在整数截断的可能。亚毫秒级比较可参考[同计时器光电测量](deep-dive.md#links)，另用 [USB 服务间隔和原始位移](deep-dive.md#high-rate)分离主机侧误差。
+
 ## 测按下到画面响应
 
 参考 [NVIDIA 的点击与亮度变化测量原理](https://www.nvidia.com/en-us/geforce/news/reflex-latency-analyzer-360hz-g-sync-monitors/)。本工具使用相机录像，不依赖显示器内置分析器。
