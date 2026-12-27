@@ -1,0 +1,20 @@
+PASS 20 timeline assertions
+PASS 1 no inputs
+PASS 2 only one input
+PASS 3 HDMI + CEC child
+PASS 4 DP + HDMI window | 计时结束  ·  双路回调最长重合 30.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 5 swap and single | 计时结束  ·  单路结束时 A 就绪
+PASS 6 A timeout | 计时结束  ·  未启动 B。A 需连续就绪 5 秒。
+PASS 7 A flaps, B waits 5 continuous seconds | 手动结束  ·  双路回调最长重合 0.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 8 A displaced by B | 计时结束  ·  双路回调最长重合 0.0s  ·  加入 B 后 A 丢失就绪 1 次
+PASS 9 B unavailable reason 6 | 计时结束  ·  双路回调最长重合 0.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 10 B then A lose video | 计时结束  ·  双路回调最长重合 5.2s  ·  加入 B 后 A 丢失就绪 1 次
+PASS 11 connection failure | 计时结束  ·  双路回调最长重合 0.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 12 back, new session, stale B, background | 退出前台  ·  单路结束时 A 就绪
+PASS 13 no layout | 未获得显示区域  ·  未启动 B。A 需连续就绪 5 秒。
+PASS 14 popup rejected | 计时结束  ·  双路回调最长重合 30.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 15 B throws | 计时结束  ·  双路回调最长重合 0.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 16 A and B ready for 30s | 计时结束  ·  双路回调最长重合 30.0s  ·  加入 B 后 A 丢失就绪 0 次
+PASS 17 identical callbacks, unseen A freeze cannot be identified | 计时结束  ·  双路回调最长重合 30.0s  ·  加入 B 后 A 丢失就绪 0 次
+Scenarios=17 checks=117
+PASS 10000 randomized traces, 120 samples each, independent duration and loss oracle

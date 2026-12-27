@@ -1,0 +1,9 @@
+Synthetic RGB8 composition, threshold 8. A = 3840x2160, 160 frames. B = 1920x1080, 60 frames, scaled to 4K.
+Matched sampled pixels: A through B background = 1188834; B foreground = 199966; mismatches = 0.
+Idealized regular sampling at 240 samples/s for 1 simulated second. All branches use the same ready callbacks.
+reference: A=160 B=60 successive frame samples (includes first frame).
+drop-to-120: A=120 B=60 successive frame samples (includes first frame).
+drop-to-60: A=60 B=60 successive frame samples (includes first frame).
+freeze-A: A=1 B=60 successive frame samples (includes first frame).
+RGB (16,16,16) not keyed at 8, keyed at 16. Dark blue (0,0,96) kept at 8.
+No real display, camera, timing, or HDR data was used.

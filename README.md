@@ -139,6 +139,10 @@ pythonw.exe -B app\hdrosd.py
 
 高级配置在 `app/hdrosd.py` 顶部：`SDR = 0`、`HDR = 3`，对应分区控光值 `0 关 / 1 低 / 2 中 / 3 高`。程序不写入色域寄存器，色域请在显示器 OSD 手动设置。
 
+## 实验记录
+
+[双路输入与透明叠加验证](docs/dual-input/README.md) 记录了离线抠黑和输入状态模拟结果。两路直连叠加并保持主机 4K 160 Hz 仍待实机验证，当前版本未提供此功能。
+
 ## 工作原理与致谢
 
 程序使用 Windows `DisplayConfigGetDeviceInfo` 读取 Advanced Color 状态：优先采用 `GET_ADVANCED_COLOR_INFO_2` 的 `activeColorMode`，老系统回退到标志位解码（enabled 且未强制广色域才算 HDR），因此 SDR 下开启「自动管理应用的颜色」（WCG 模式）不会被误判为 HDR；多屏目标不明确或状态未知时，不进行 HDR 配置写入。通过无线 ADB 写入 MTK 寄存器及对应 Android settings，并发送画质刷新广播；写入前后检查 HDR 状态，通过实际寄存器回读判断是否匹配。
