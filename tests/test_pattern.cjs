@@ -1,0 +1,52 @@
+// Feed the actual test card's drawing routine to FFmpeg. No browser or display is emulated.
+// Run from the repository root with Node, Python 3 and FFmpeg on PATH.
+const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const vm = require("node:vm");
+
+const tools = path.join(__dirname, "..", "tools", "dual_input");
+const pixels = Buffer.alloc(3072);
+const canvas = {
+  fillText() {},
+  fillRect(x, y, w, h) {
+    if (y !== 1016) return;
+    assert.equal(h, 128);
+    const color = this.fillStyle;
+    const [red, green, blue] = [1, 3, 5].map(i=>parseInt(color.slice(i,i+2),16));
+    const offset = x < 1920 ? x - 128 : 1536 + x - 2176;
+    pixels.fill(Math.round(.299*red+.587*green+.114*blue),offset,offset+w);
+  }
+};
+const mock = {getContext:()=>canvas};
+const env = vm.createContext({document:{querySelector:()=>mock,addEventListener(){}}});
+const html = fs.readFileSync(path.join(tools,"pattern.html"),"utf8");
+vm.runInContext(html.split("<script>")[1].split("</script>")[0],env);
+const paint = new vm.Script(`
+  role="A"; ink="#4ce4f8"; left=128; code((16340+Math.floor(t/3))%16384);
+  role="B"; ink="#ffc358"; left=2176; code(Math.floor(Math.min(t,479)/4));
+`);
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "monitor-test-"));
+try {
+  const raw = path.join(tmp, "test.raw");
+  const clip = path.join(tmp, "test.mkv");
+  const fd = fs.openSync(raw, "wx");
+  try {
+    for (let t=0; t<960; t++) {
+      env.t = t;
+      paint.runInContext(env);
+      if (t===10) pixels.fill(98,0,96);
+      for (let row=0; row<8; row++) fs.writeSync(fd,pixels);
+    }
+  } finally { fs.closeSync(fd); }
+  execFileSync("ffmpeg", ["-loglevel","error","-f","rawvideo","-pixel_format","gray",
+    "-video_size","3072x8","-framerate","480","-i",raw,"-c:v","ffv1",clip]);
+  const result = JSON.parse(execFileSync(process.env.PYTHON || (process.platform==="win32"?"python":"python3"),
+    ["-B",path.join(tools,"optical.py"),clip,"--fps","480",
+     "--a","0,0,1536,8","--b","1536,0,1536,8"],{encoding:"utf8"}));
+  assert.deepEqual([result.A.samples,result.A.invalid,result.A.step_one,result.A.other_steps],[960,1,319,0]);
+  assert.deepEqual([result.B.changes,result.B.invalid,result.B.longest_equal_run],[119,0,484]);
+  console.log(JSON.stringify(result,null,2));
+} finally { fs.rmSync(tmp,{recursive:true,force:true}); }
