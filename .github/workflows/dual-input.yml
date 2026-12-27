@@ -1,0 +1,33 @@
+name: Dual input diagnostic APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/dual_input/android/**'
+      - 'tests/TrialTest.java'
+      - '.github/workflows/dual-input.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check timeline and build with Android SDK 34
+        run: |
+          mkdir -p "$RUNNER_TEMP/timeline"
+          javac --release 8 -d "$RUNNER_TEMP/timeline" tools/dual_input/android/Trial.java tests/TrialTest.java
+          java -cp "$RUNNER_TEMP/timeline" local.monitor.dual.TrialTest
+          python3 -B tools/dual_input/android/build.py
+          sha256sum tools/dual_input/android/out/MonitorDual.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MonitorDual-test
+          path: tools/dual_input/android/out/MonitorDual.apk
+          if-no-files-found: error
+          retention-days: 14

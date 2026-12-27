@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 *.log
+
+/tools/dual_input/android/out/
+/dual-local/

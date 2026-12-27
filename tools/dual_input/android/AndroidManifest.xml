@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.monitor.dual">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <queries>
+        <intent><action android:name="android.media.tv.TvInputService"/></intent>
+    </queries>
+    <application android:label="Monitor • Dual Probe" android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name=".Probe" android:exported="true"
+            android:excludeFromRecents="true" android:screenOrientation="landscape"/>
+    </application>
+</manifest>
