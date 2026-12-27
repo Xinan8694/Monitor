@@ -14,14 +14,19 @@ canvas:fullscreen{display:block;image-rendering:pixelated;cursor:none}#msg{color
 <h1>双路输入测试卡</h1>
 <p>分别在两台电脑上选择角色。先将桌面设为 3840 × 2160，关闭浏览器缩放和动态刷新。全屏尺寸不匹配时，测试自动退出。</p>
 <button onclick="start('A')">A　青色主画面</button><button onclick="start('B')">B　黑底橙色前景</button>
-<p>空格暂停或继续，Esc 退出。帧号按浏览器绘制回调递增。拍摄两条色码，可独立检查两路画面更新。</p><p id="msg"></p>
+<p>空格暂停或继续，Esc 退出。帧号按浏览器绘制回调递增。拍摄两条色码，可独立检查两路画面更新。</p>
+<p>测响应时，按住鼠标左键或 Enter，色码下方的方块会变白，松开后变暗。A 在左侧，B 在右侧。</p><p id="msg"></p>
 </main>
 <canvas width="3840" height="2160"></canvas>
 <script>
 const cv=document.querySelector('canvas'), ctx=cv.getContext('2d',{alpha:false});
 const msg=document.querySelector('#msg');
 let role, bg, ink, left, paused=false, n=0, fps=0, samples=0, last=0, request=0;
+let mouseHeld=false, enterHeld=false;
 function rect(x,y,w,h,color){ctx.fillStyle=color;ctx.fillRect(x,y,w,h);}
+function responsePatch(){
+  rect(left+576,1220,384,216,mouseHeld||enterHeld?'#ffffff':bg);
+}
 function label(x,y,value,px=36){
   ctx.font='bold '+px+'px monospace';ctx.fillStyle=ink;ctx.fillText(value,x,y);
 }
@@ -43,6 +48,7 @@ function base(){
   }
   for(let i=0;i<384;i++)rect(1536+2*i+(role==='A'?0:1),250,1,100,ink);
   label(left,805,role+'   /   3840 × 2160',54);
+  mouseHeld=enterHeld=false;
 }
 function code(value){
   // 14-bit counter, even parity and role. Each bit is a complementary pair.
@@ -75,6 +81,17 @@ async function start(r){
   catch(e){msg.textContent='无法全屏，请使用允许本地网页全屏的桌面浏览器。';}
 }
 document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement)cancelAnimationFrame(request);});
+// Draw directly on press, without waiting for the counter's next callback.
+for(const type of ['mousedown','mouseup','keydown','keyup','blur']){
+  document.addEventListener(type,e=>{
+    if(document.fullscreenElement!==cv)return;
+    if(type==='blur')mouseHeld=enterHeld=false;
+    else if(type.startsWith('mouse')&&e.button===0)mouseHeld=type==='mousedown';
+    else if(e.code==='Enter'&&!e.repeat)enterHeld=type==='keydown';
+    else return;
+    responsePatch();
+  },type==='blur');
+}
 document.addEventListener('keydown',e=>{
   if(e.code==='Space'&&!e.repeat&&document.fullscreenElement===cv){
     e.preventDefault();paused=!paused;last=samples=0;code(n);

@@ -9,9 +9,11 @@ const vm = require("node:vm");
 
 const tools = path.join(__dirname, "..", "tools", "dual_input");
 const pixels = Buffer.alloc(3072);
+let patch;
 const canvas = {
   fillText() {},
   fillRect(x, y, w, h) {
+    if (y === 1220) patch = [x, w, h, this.fillStyle];
     if (y !== 1016) return;
     assert.equal(h, 128);
     const color = this.fillStyle;
@@ -21,9 +23,31 @@ const canvas = {
   }
 };
 const mock = {getContext:()=>canvas};
-const env = vm.createContext({document:{querySelector:()=>mock,addEventListener(){}}});
+const events = {};
+const env = vm.createContext({document:{
+  querySelector:()=>mock,
+  addEventListener(type,fn){ (events[type] ??= []).push(fn); }
+}});
 const html = fs.readFileSync(path.join(tools,"pattern.html"),"utf8");
 vm.runInContext(html.split("<script>")[1].split("</script>")[0],env);
+function send(type, values={}){ events[type].forEach(fn=>fn(values)); }
+send("mousedown",{button:0});
+assert.equal(patch,undefined);
+env.document.fullscreenElement=mock;
+for (const [x,color] of [[128,"#253742"],[2176,"#000"]]){
+  vm.runInContext(`left=${x};bg="${color}";`,env);
+  send("mousedown",{button:0});
+  assert.deepEqual(patch,[x+576,384,216,"#ffffff"]);
+  send("keydown",{code:"Enter"});
+  send("mouseup",{button:0});
+  assert.equal(patch[3],"#ffffff");
+  send("keyup",{code:"Enter"});
+  assert.equal(patch[3],color);
+  send("keydown",{code:"Enter"});
+  assert.equal(patch[3],"#ffffff");
+  send("blur");
+  assert.equal(patch[3],color);
+}
 const paint = new vm.Script(`
   role="A"; ink="#4ce4f8"; left=128; code((16340+Math.floor(t/3))%16384);
   role="B"; ink="#ffc358"; left=2176; code(Math.floor(Math.min(t,479)/4));
