@@ -76,7 +76,9 @@ public final class Probe extends Activity {
                 log("inventory only: no valid selection");
                 return;
             }
-            trial = new Trial(now(), idB != null);
+            int seconds = Math.max(15, Math.min(600, getIntent().getIntExtra("seconds", 45)));
+            trial = new Trial(now(), idB != null, seconds);
+            log("duration_s=" + seconds);
             log("layout=" + layout + " subHint=" + hint);
             handler.post(poll);
         } catch (RuntimeException e) { failure(e); }

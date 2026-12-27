@@ -23,6 +23,12 @@ public class TrialTest {
         check(t.tick(55009)==Trial.Action.WAIT && t.tick(55010)==Trial.Action.END);
         check(new Trial(1, false).tick(45001)==Trial.Action.END);
         check(new Trial(1, true).tick(25001)==Trial.Action.END);
+        t = new Trial(0, true, Integer.MAX_VALUE);
+        t.video(false, true, 0);
+        check(t.tick(5000)==Trial.Action.OPEN_B);
+        check(t.tick(604999)==Trial.Action.WAIT && t.tick(605000)==Trial.Action.END);
+        check(new Trial(0, false, -1).tick(14999)==Trial.Action.WAIT);
+        check(new Trial(0, false, -1).tick(15000)==Trial.Action.END);
         Random rng = new Random(3200160);
         for (int test = 0; test < 10000; test++) {
             t = new Trial(0, true);

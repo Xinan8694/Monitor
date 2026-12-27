@@ -4,12 +4,17 @@ package local.monitor.dual;
 final class Trial {
     enum Action { WAIT, OPEN_B, END }
     private final boolean dual;
-    private final long start;
+    private final long start, duration;
     private long stable = -1, opened = -1, both = -1, longest = 0;
     private int losses = 0;
     private boolean a, b;
 
     Trial(long now, boolean dual) {
+        this(now, dual, 45);
+    }
+
+    Trial(long now, boolean dual, int seconds) {
+        duration = 1000L * Math.max(15, Math.min(600, seconds));
         this.dual = dual;
         start = now;
     }
@@ -31,8 +36,8 @@ final class Trial {
     }
 
     Action tick(long now) {
-        if (!dual) return now - start >= 45000 ? Action.END : Action.WAIT;
-        if (opened >= 0) return now - opened >= 45000 ? Action.END : Action.WAIT;
+        if (!dual) return now - start >= duration ? Action.END : Action.WAIT;
+        if (opened >= 0) return now - opened >= duration ? Action.END : Action.WAIT;
         if (now - start >= 25000) return Action.END;
         if (stable >= 0 && now - stable >= 5000) {
             opened = now;
