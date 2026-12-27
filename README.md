@@ -141,7 +141,7 @@ pythonw.exe -B app\hdrosd.py
 
 ## 实验记录
 
-[双路输入与透明叠加验证](docs/dual-input/README.md) 记录了离线抠黑和输入状态模拟结果。两路直连叠加并保持主机 4K 160 Hz 仍待实机验证，当前版本未提供此功能。
+[双路输入与透明叠加验证](docs/dual-input/README.md) 包含硬件调查、双路 4K 离线试验和[实机诊断手册](docs/dual-input/field-guide.md)。独立探针用于检查并发与降帧。两路直连 4K 160 Hz 透明叠加尚未实机验证，托盘程序仍只负责原有功能。
 
 ## 工作原理与致谢
 
