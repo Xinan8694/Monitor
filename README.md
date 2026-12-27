@@ -1,162 +1,19 @@
 # Monitor · Redmi G Pro 32U 2026
 
-Monitor 让显示器的分区控光跟随 Windows HDR 状态，并提供背光快捷键。项目同时研究如何让两台电脑直连显示器，在屏内合成两路 4K 160 Hz 画面，并独立切换一套键鼠。
+根据 Windows HDR 状态自动调节分区控光。HDR 时设为高，SDR 时关闭。按 `Alt + ↑` / `Alt + ↓` 调节背光，每次 5 级。
 
-[安装与启动](#开始使用) · [日常操作](#日常操作) · [双路透明叠加](#双路透明叠加) · [低延迟 KVM](#低延迟-kvm) · [实机验证路线](#实机验证路线) · [故障排查](#故障排查)
+## 快速启动
 
-## 功能一览
+1. 在 Windows 10（1709+）或 Windows 11 上安装 Python 3.8+ 和 [ADB](https://developer.android.com/tools/releases/platform-tools)，将工具目录加入 `PATH`。
+2. 电脑和显示器连接同一局域网，在显示器上开启 ADB 调试。
+3. [下载并解压](https://github.com/Xinan8694/Monitor/archive/refs/heads/main.zip)，将 [app/hdrosd.py](app/hdrosd.py) 的 `MONITOR_IP` 改为显示器 IP。
+4. 双击 `启动.vbs`，首次连接时在显示器上允许授权。
 
-| 功能 | 当前进度 | 现在可以做什么 |
-| --- | --- | --- |
-| HDR 与分区控光联动 | **已可用** | Windows 切换到 HDR 时设为高，回到 SDR 时关闭。通过 MTK 寄存器回读核验 |
-| 背光调节 | **已可用** | 按 `Alt + ↑` 或 `Alt + ↓` 调节，步长 5，范围 1–100 |
-| 双路 4K 160 Hz 透明叠加 | **算法已离线验证** | 用测试卡和独立诊断 APK 检查两路视频能否同时更新。硬件抠黑和高刷输出待实测 |
-| 键鼠独立切换 | **策略已离线模拟** | 演示控制权切换，检查 USB 设备归属。原生 KVM 能力及操作延迟待实测 |
+[使用指南](docs/windows.md) · [故障排查](docs/windows.md#故障排查)
 
-**双击 `启动.vbs` 只会启动 Windows 画质工具。** 日常使用无需安装诊断 APK。当前版本不会合成两台电脑的画面，也不会转发键鼠输入。
+## 研究进展
 
-## 开始使用
+- **[双路 4K 160 Hz 透明叠加](docs/dual-input/README.md)**　黑底透明算法已离线验证，双路并发和屏内合成待实测。
+- **[低延迟 KVM](docs/dual-input/kvm.md)**　已模拟键鼠独立切换，原生 USB 切换能力和延迟待实测。
 
-### 1. 准备环境
-
-1. 使用 Windows 10 1709 或更新版本，或 Windows 11。安装 Python 3.8 及以上版本，确保命令行能找到 `pythonw.exe`。
-2. 安装 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。将工具目录加入 `PATH`，或将 `adb.exe` 和 `AdbWin*.dll` 放在 `启动.vbs` 旁边。
-3. 让电脑和显示器连接同一局域网。在显示器的 **设置 → 账号与安全** 里打开 **ADB 调试**。首次连接时在显示器上允许授权。
-
-### 2. 解压并启动
-
-1. [下载 main 的 ZIP](https://github.com/Xinan8694/Monitor/archive/refs/heads/main.zip)，解压到固定目录。保留 `启动.vbs` 和完整的 [app 文件夹](app/)。
-2. 打开 [app/hdrosd.py](app/hdrosd.py)，将顶部的 `MONITOR_IP` 改成显示器的实际地址，默认值为 `192.168.5.25`。不清楚地址时可用[扫描命令](#进阶与诊断)。
-3. 双击 **`启动.vbs`**。程序会尝试为当前用户注册开机自启，启动后常驻 Windows 通知区域。将鼠标悬停在托盘图标上，查看模式、分区控光和亮度。
-
-默认寄存器配置针对 Redmi G Pro 32U。其他型号或固件可能不同，请先核实兼容性。
-
-<details>
-<summary>更新、移动程序与 Windows 发布者提示</summary>
-
-从托盘右键退出旧版，再解压并启动新版。单实例机制会阻止两份程序同时运行。新版启动后会尝试更新自启路径，确认可用后再删除旧目录。启动脚本禁用 Python 字节码缓存，旧版留下的 `__pycache__` 可在退出后删除。
-
-若 Windows 提示“未知发布者”，请先核实文件来源。确认可信后，可在 ZIP 属性中选择“解除锁定”再解压，或在提示窗口取消“打开此文件前总是询问”。不要对来源不明的文件解除锁定。
-
-</details>
-
-## 日常操作
-
-### 托盘
-
-| 图标 | Windows 状态 | 默认分区控光 |
-| :---: | --- | --- |
-| `SDR` | 标准动态范围 | 关 |
-| `HDR` | 高动态范围 | 高 |
-| `?` | 暂时无法确定 | 暂停写入 |
-
-**托盘图标显示 Windows 的模式。** 要确认显示器是否已同步，请悬停查看寄存器回读值。右键选择 **退出** 可关闭程序。
-
-HDR 联动只调整分区控光。色域请在显示器 OSD 中手动设置，SDR 配合 Windows「自动管理应用的颜色」时建议选择「自动」。
-
-### 调节亮度
-
-按 `Alt + ↑` 增加 5，按 `Alt + ↓` 降低 5。主屏底部会显示亮度和进度条，不抢焦点，约 1.8 秒后消失。
-
-有最近确认值时，屏幕提示和托盘会先显示预计亮度，再用回读值校正。回读不会重新弹出已经消失的提示。无法确认时会提示“未确认”，没有可用的初始值时程序不会猜测亮度。
-
-## 实验记录
-
-### 双路透明叠加
-
-目标是主机 A（RTX 4070 Ti）和副机 B（核显）各用一根视频线直连显示器。两路输入和最终输出均为 **3840 × 2160 @ 160 Hz**。B 输出黑底文字和轮廓，显示器在 B 为纯黑的位置显示 A，其余位置保留 B 的原始像素坐标。优先保持 A 的低延迟直通路径。
-
-[离线像素试验](docs/dual-input/offline.md)逐点核对了 160 对原生 4K 测试图，约 13.27 亿个像素都符合预设规则。该试验将 RGB 最大分量不超过 8 的像素视为透明，会丢失部分暗色细节。**最终目标只去掉纯黑。** 这次试验没有测量实时吞吐量或显示器的处理能力。
-
-[早期实验与数据](docs/dual-input/README.md) · [4K 测试卡](tools/dual_input/pattern.html) · [帧号分析器](tools/dual_input/optical.py)
-
-### 低延迟 KVM
-
-单画面时，键鼠跟随已确认的前台信号源。双画面时，默认控制 A，可单独切到 B，保持两路视频不变。离线模拟还支持按住侧键临时控制 B、松开回到 A。实际快捷键尚未启用。
-
-先以键鼠直插电脑为基准，优先验证显示器能否独立切换 USB 上行。若无法独立切换，再测试外接 USB 硬件切换器，视频仍然直连。**先比较正常操作时从按下到画面响应的延迟，再单独记录切换后多久能操作。** 160 Hz 下每帧约 6.25 毫秒，即使刷新率相同，额外缓存一帧也会增加延迟。
-
-[键鼠策略与 USB 检查](docs/dual-input/kvm.md) · [延迟对照测试](docs/dual-input/latency.md) · [离线模拟器](tools/dual_input/kvm.py)
-
-### 硬件架构与技术发现
-
-- 同型号第三方日志报告 MediaTek MT9655 和 Android 14。DP 与 HDMI 使用不同的 TV 输入服务，因此优先测试 A 接 DP、B 接 HDMI 1。两个服务能否同时占用接收和解压资源仍待确认。
-- 同型号已有 HDMI 画面叠加 Android 字幕的案例。双电脑方案还要求第二路外部视频独立更新，并能根据 B 的像素颜色决定是否显示 A。整层半透明会让黑底压暗主画面。
-- 优先查找副视频层的硬件颜色键控能力。如果只能给图形层设置透明度，再验证能否单独取得 B 的原始画面并转换成带透明通道的图层。
-
-[硬件调查、驱动源码与证据](docs/dual-input/hardware.md) · [EDID 样本摘要](docs/dual-input/edid-samples.csv)
-
-## 实机验证路线
-
-按[实机手册](docs/dual-input/field-guide.md)记录单路基线，再逐步增加负载。视频和 USB 可分别测试。
-
-| 顺序 | 要回答的问题 | 验证方法 |
-| --- | --- | --- |
-| 1 | 两路视频能同时更新吗？ | 先用 1080p 60 Hz，分别暂停 A、B，观察另一幅画面是否继续运动 |
-| 2 | 两路都能保持 4K 160 Hz 吗？ | 从 4K 60 Hz 开始，先升 A 再升 B。用高速录像核对两路帧号、重复和跳帧 |
-| 3 | 能只去掉纯黑并精准对齐吗？ | 用纯黑、近黑、彩色细线和九处十字检查遮挡、偏移与缩放 |
-| 4 | 叠加和键鼠切换各自增加多少延迟？ | 分开改变 USB 接法和叠加状态，对比中位数、P95 和未响应次数 |
-
-研究工具放在 [tools/dual_input](tools/dual_input/)。实机手册使用 ADB 默认端口 `5037`，Windows 托盘程序使用独立端口 `5038`。运行离线回归请用 Git 克隆仓库，下载的源码 ZIP 不含 `tests/` 目录。
-
-## 故障排查
-
-### 程序打不开或托盘没有图标
-
-- 确认命令行能找到 `pythonw.exe`，并检查 `启动.vbs` 旁的 `app/` 是否包含 `hdrosd.py`、`tray_icon.py` 和 `MtkDirectTool.jar`。
-- 检查通知区域的隐藏图标，确认旧实例已经退出。刚登录或 Explorer 重启后请稍等。移动过程序时，从新目录启动一次以更新自启路径。
-
-### 图标显示 `?`，或显示器没有同步
-
-- 确认 Windows 能识别目标屏幕的 HDR 状态。多屏时程序默认匹配设备路径中的 `XMI`。如果接入了多台小米显示器，请在 `app/hdrosd.py` 中将 `MONITOR_MATCH` 改成能唯一匹配目标的片段。
-- 检查显示器 IP、局域网、ADB 调试及首次授权。显示器重启后可能需要重新打开 ADB 调试。确认 `app/MtkDirectTool.jar` 仍在原位。
-
-### 快捷键或亮度不正常
-
-- 检查其他程序是否占用了 `Alt + ↑` 或 `Alt + ↓`。快捷键注册失败会写入日志。若亮度显示“未确认”，请检查 ADB、网络和显示器状态。
-- 若响应较慢，查看日志中的“等待工作线程”“等待设备锁”和“写入及回读耗时”，区分排队与设备通信耗时。
-
-### 查看日志
-
-在资源管理器地址栏输入 `%LOCALAPPDATA%\hdrosd.log`。日志达到约 1 MB 后轮转，保留一个 `hdrosd.log.1` 备份。分享前请检查其中的本机信息。
-
-## 进阶与诊断
-
-在仓库根目录打开 Windows 命令提示符。前两条命令与托盘程序共用独立的 ADB 服务，建议先从托盘退出。按需选择一条运行。
-
-```bat
-REM 扫描同网段可连接的显示器，不会保存 IP 配置
-python -B app\hdrosd.py --discover
-
-REM 根据当前 Windows HDR 状态执行一次同步，可能写入分区控光
-python -B app\hdrosd.py --once
-
-REM 从命令行启动常驻程序
-pythonw.exe -B app\hdrosd.py
-```
-
-在 `app/hdrosd.py` 顶部可修改 `SDR = 0` 和 `HDR = 3`。分区控光取值为 `0 关`、`1 低`、`2 中`、`3 高`。
-
-## 后台行为与限制
-
-<details>
-<summary>刷新间隔、连续调节、断线恢复与显示缩放</summary>
-
-- 程序约每 250 毫秒检查一次 Windows HDR 状态，变化稳定 0.5 秒后才尝试同步。正常连接时约每 4 秒读取一次显示器寄存器。从显示器菜单调节背光后，程序要等下次读数才能更新。
-- 连续按键会逐次限制在 1–100 再合并处理。待处理的亮度请求优先于后台刷新和 HDR 同步，已经开始的设备操作无法中断。
-- 断线或全部寄存器不可读时，重试间隔从约 5 秒逐步增加至最多 60 秒，必要时重新部署显示器端工具。忙碌或断线时刷新会变慢。
-- 监测、亮度和托盘提示线程遇到异常时会记录并尝试继续。开机或 Explorer 重启后若图标添加失败，程序也会重试。实际恢复情况取决于 Windows、网络和显示器固件。
-- 正常退出会关闭本程序的 ADB 服务，保留默认端口上的服务。强制结束进程时可能残留子进程。
-- 托盘和屏幕提示使用启动时的系统 DPI。托盘采用白色文字，宽度可能与 Windows 输入法的 `ENG` 不同。更改缩放或主屏后若显示异常，请重启程序。
-
-</details>
-
-## 工作原理与致谢
-
-Windows 工具使用 Python 标准库和 Win32 API。通过 `DisplayConfigGetDeviceInfo` 读取 Advanced Color 状态，优先采用 `GET_ADVANCED_COLOR_INFO_2` 的 `activeColorMode`。老系统根据启用标志和强制广色域标志判断 HDR，避免将 SDR 下的自动颜色管理误判为 HDR。多屏目标不明确或状态未知时，程序暂停 HDR 联动写入。
-
-程序通过无线 ADB 写入 MTK 寄存器及对应 Android 设置，发送画质刷新广播，并在写入前后检查 HDR 状态。同步是否成功以寄存器回读为准。调节背光使用 `g_disp__disp_back_light`，画面黑电平寄存器 `g_video__brightness` 保持不变。
-
-寄存器辅助工具 `app/MtkDirectTool.jar` 来自 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT），该项目注明原始来源为 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)。缺少此工具时，仅写入 Android 设置无法确认同步成功。
-
-感谢 [ViceHUD-TV](https://github.com/vyouweiyou/ViceHUD-TV) 提供同型号视频叠字案例，以及 [XHFlow](https://github.com/XHFO/XHFlow) 提供输入源与显示环境的参考实现。
+[硬件调查](docs/dual-input/hardware.md) · [实机手册](docs/dual-input/field-guide.md) · [延迟测试](docs/dual-input/latency.md)
