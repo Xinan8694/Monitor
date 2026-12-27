@@ -143,6 +143,8 @@ pythonw.exe -B app\hdrosd.py
 
 [双路输入与透明叠加验证](docs/dual-input/README.md) 包含硬件调查、双路 4K 离线试验和[实机诊断手册](docs/dual-input/field-guide.md)。独立探针用于检查并发与降帧。两路直连 4K 160 Hz 透明叠加尚未实机验证，托盘程序仍只负责原有功能。
 
+[键鼠切换与 USB 实机检查](docs/dual-input/kvm.md) 提供离线模拟和只读诊断。单画面跟随已确认的信号源，双画面单独选择控制对象。原生 KVM 能力待测，当前版本不会实际转发键鼠。
+
 ## 工作原理与致谢
 
 程序使用 Windows `DisplayConfigGetDeviceInfo` 读取 Advanced Color 状态：优先采用 `GET_ADVANCED_COLOR_INFO_2` 的 `activeColorMode`，老系统回退到标志位解码（enabled 且未强制广色域才算 HDR），因此 SDR 下开启「自动管理应用的颜色」（WCG 模式）不会被误判为 HDR；多屏目标不明确或状态未知时，不进行 HDR 配置写入。通过无线 ADB 写入 MTK 寄存器及对应 Android settings，并发送画质刷新广播；写入前后检查 HDR 状态，通过实际寄存器回读判断是否匹配。
