@@ -28,4 +28,4 @@ B 在原生 4K 时可用[测试卡](../../tools/dual_input/pattern.html)。下�
 python -B tools\dual_input\optical.py dual-local\clip.mp4 --fps 480 --b 2176,1016,1536,128 --csv dual-local\samples.csv
 ~~~
 
-码条编号每 16384 次回绕。`invalid` 多时先排查曝光和取景，`other_steps` 可能包含误码或跳号。不同电脑的帧号差不能直接换算延迟。
+码条编号每 16384 次回绕。分析器只统计相邻且都可读的帧。离线模拟 160 Hz 画面、480 fps 拍摄时，若每次换帧都夹一张不可读样本，10 秒内即使读到 1600 个不同帧号，变化率也会报 0。先查 CSV 中的无效样本分布，缩短曝光并换个起始时刻复拍。`other_steps` 可能包含误码或跳号。不同电脑的帧号差不能直接换算延迟。
