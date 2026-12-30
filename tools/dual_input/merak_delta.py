@@ -12,6 +12,11 @@ import re
 import subprocess
 import time
 
+if __package__:
+    from .probe import Adb
+else:
+    from probe import Adb
+
 SCHEMA = "merak-delta/1"
 BASE = "/sys/devices/platform/"
 DIR = re.compile(re.escape(BASE) + r"(?:[a-zA-Z0-9_@][a-zA-Z0-9,.:_+@-]*/){1,4}mtk_dbg")
@@ -100,23 +105,14 @@ def choose(names):
 
 
 def shell_reader(serial, adb):
-    if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+",serial):
-        raise ValueError("invalid adb selector")
+    device = Adb(serial, adb, timeout=15)
+
     def read(command, partial=False):
-        p = subprocess.run([adb, "-P", "5037", "-s", serial, "shell", command],
-                           capture_output=True, timeout=15, check=False)
-        s = p.stdout.decode("utf-8","replace").strip()
-        if p.returncode and not (partial and s):
-            err = (s + p.stderr.decode("utf-8","replace")).lower()
-            raise RuntimeError(next((q for q in ("permission denied","no such file","unauthorized",
-                                                  "offline","not found") if q in err), "adb error"))
-        if not s or re.match(r"(?i)(error:|securityexception|permission denial)", s):
-            raise RuntimeError("empty or unavailable")
-        return s
+        return device.shell(command, allow_partial=partial)
     return read
 
 
-def snapshot(read, samples, interval):
+def snapshot(read, samples, interval, *, include_usb=False):
     start = time.monotonic()
     out = dict(schema=SCHEMA, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                groups={}, static={}, samples=[], errors={})
@@ -156,7 +152,9 @@ def snapshot(read, samples, interval):
                 out["static"][path] = node(path,path)
     if not out["groups"]:
         out["errors"]["groups"] = "no matching visible display group; support unknown"
-    out["usb"] = decode_usb(get("usb",USB))
+    # Preserve v1 keys. Skipping USB is different from a failed USB read.
+    out["usb_requested"] = include_usb
+    out["usb"] = decode_usb(get("usb", USB) if include_usb else "")
     for i in range(samples):
         mark = round(time.monotonic()-start,4)
         values = {p:node(p, str(i)+" "+p) for p in dynamic}
@@ -172,8 +170,12 @@ def snapshot(read, samples, interval):
 def compare(a,b):
     if a.get("schema") != SCHEMA or b.get("schema") != SCHEMA:
         raise ValueError("unsupported format")
+    # Reports predating --usb always requested USB. Never report a skipped
+    # inventory as an unplug event.
+    compare_usb = all(s.get("usb_requested", True) for s in (a, b))
+
     def flatten(s):
-        out = {"usb":s["usb"]}
+        out = {"usb": s["usb"]} if compare_usb else {}
         for path, item in s["static"].items():
             out[path] = item and item["raw"]
         for sample in s["samples"]:
@@ -206,7 +208,7 @@ def self_test():
         if cmd == "cat "+s+"/active_port":
             raise RuntimeError("permission denied")
         return values[cmd]
-    a=snapshot(fake,2,0)
+    a=snapshot(fake,2,0,include_usb=True)
     assert len(a["groups"]) == 2 and len(a["errors"]) == 2
     assert a["usb"]["devices"]["1-2.3"]["speed"] == "480"
     assert a["usb"]["roles"]["/sys/class/typec/port0/data_role"] == "[host] device"
@@ -216,7 +218,7 @@ def self_test():
     assert not choose({"debug_info","panel_Backlight_on"})
     assert not compare(a,a)["changed"]
     values["cat "+d+"/debug_info"]=rows.replace("rwdiff | 0","rwdiff | 1")
-    assert set(compare(a,snapshot(fake,1,0))["changed"]) == {d+"/debug_info"}
+    assert set(compare(a,snapshot(fake,1,0,include_usb=True))["changed"]) == {d+"/debug_info"}
     print("PASS synthetic adb only")
 
 
@@ -228,6 +230,7 @@ def main():
     q.add_argument("--serial", required=True)
     q.add_argument("--adb", default="adb")
     q.add_argument("--samples", type=int, default=3)
+    q.add_argument("--usb", action="store_true", help="also inspect USB devices and port roles for KVM")
     q.add_argument("--interval", type=float, default=0.5)
     q.add_argument("output", type=Path)
     q = modes.add_parser("diff")
@@ -244,7 +247,8 @@ def main():
                 p.error("samples 1..30, interval 0.1..60")
             if args.output.exists():
                 p.error("output exists")
-            info = snapshot(shell_reader(args.serial,args.adb),args.samples,args.interval)
+            info = snapshot(shell_reader(args.serial, args.adb), args.samples, args.interval,
+                            include_usb=args.usb)
             with args.output.open("x",encoding="utf8") as f:
                 json.dump(info,f,indent=2)
             print("display groups:",len(info["groups"]),"errors:",len(info["errors"]))

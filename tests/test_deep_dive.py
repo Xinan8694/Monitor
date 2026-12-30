@@ -28,8 +28,6 @@ class SnapshotTests(unittest.TestCase):
 
     def test_no_groups_is_unknown(self):
         def missing(command, partial=False):
-            if command == delta.USB:
-                return "end"
             self.assertEqual(command, delta.DISCOVER)
             raise RuntimeError("permission denied")
 
@@ -38,6 +36,26 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snap["errors"]["discover"], "permission denied")
         self.assertIsNone(snap["usb"]["devices"])
         self.assertIsNone(snap["usb"]["roles"])
+
+    def test_usb_opt_in_and_legacy_diff(self):
+        def read(cmd, partial=False):
+            if cmd == delta.USB:
+                return "dev 1-2 1234 abcd 480 00\nend"
+            self.assertEqual(cmd, delta.DISCOVER)
+            return ""
+
+        reader = mock.Mock(side_effect=read)
+        display = delta.snapshot(reader, 1, 0)
+        reader.assert_called_once_with(delta.DISCOVER, True)
+        self.assertFalse(display["usb_requested"])
+        both = delta.snapshot(reader, 1, 0, include_usb=True)
+        self.assertIn("1-2", both["usb"]["devices"])
+        legacy = dict(both)
+        del legacy["usb_requested"]
+        self.assertNotIn("usb", delta.compare(display, legacy)["changed"])
+        self.assertNotIn("usb", delta.compare(both, display)["changed"])
+        legacy["usb"] = delta.decode_usb("end")
+        self.assertIn("usb", delta.compare(legacy, both)["changed"])
 
     def test_no_side_effect_attributes(self):
         forbidden = {"panel_Backlight_on", "panel_Backlight_off", "main_video_pixel_mute",
@@ -78,9 +96,23 @@ class SnapshotTests(unittest.TestCase):
             delta.shell_reader("192.0.2.1:5555", "adb")(delta.USB)
             self.assertEqual(run.call_args[0][0],
                              ["adb", "-P", "5037", "-s", "192.0.2.1:5555", "shell", delta.USB])
+            self.assertEqual(run.call_args.kwargs["timeout"], 15)
             with self.assertRaises(ValueError):
                 delta.shell_reader("device; other", "adb")
             run.assert_called_once()
+
+    @mock.patch("probe.subprocess.run")
+    def test_partial_discovery_only_when_requested(self, run):
+        read = delta.shell_reader("monitor", "adb")
+        run.return_value.returncode = 1
+        run.return_value.stderr = b"permission denied"
+        run.return_value.stdout = b"one-visible-path\n"
+        self.assertEqual(read(delta.DISCOVER, partial=True), "one-visible-path")
+        with self.assertRaisesRegex(RuntimeError, "permission denied"):
+            read(delta.DISCOVER)
+        run.return_value.stdout = b""
+        with self.assertRaisesRegex(RuntimeError, "permission denied"):
+            read(delta.DISCOVER, partial=True)
 
 
 class PublishedResultsTests(unittest.TestCase):

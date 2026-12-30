@@ -1,8 +1,12 @@
 # Monitor · Redmi G Pro 32U 2026
 
+项目包含两个独立部分。下方是 Windows 控光工具。研究显示器双输入时，直接看[双输入进度与下一步](docs/dual-input/README.md)，主机无需安装控光工具。
+
+## Windows 控光
+
 根据 Windows HDR 状态自动调节分区控光。HDR 时设为高，SDR 时关闭。按 `Alt + ↑` / `Alt + ↓` 调节背光，每次 5 级。
 
-## 快速启动
+### 快速启动
 
 1. 在 Windows 10（1709+）或 Windows 11 上安装 Python 3.8+ 和 [ADB](https://developer.android.com/tools/releases/platform-tools)，将工具目录加入 `PATH`。
 2. 电脑和显示器连接同一局域网，在显示器上开启 ADB 调试。
@@ -10,10 +14,3 @@
 4. 双击 `启动.vbs`，首次连接时在显示器上允许授权。
 
 [使用指南](docs/windows.md) · [故障排查](docs/windows.md#故障排查)
-
-## 研究进展
-
-- **[双路 4K 160 Hz 透明叠加](docs/dual-input/README.md)**　黑底透明算法已离线验证，双路并发和屏内合成待实测。
-- **[低延迟 KVM](docs/dual-input/kvm.md)**　已模拟键鼠独立切换，原生 USB 切换能力和延迟待实测。
-
-[硬件调查](docs/dual-input/hardware.md) · [Merak 副路与键鼠深挖](docs/dual-input/deep-dive.md) · [实机手册](docs/dual-input/field-guide.md) · [延迟测试](docs/dual-input/latency.md)

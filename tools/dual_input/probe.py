@@ -91,13 +91,15 @@ def node_value(path, raw):
 
 
 class Adb:
-    def __init__(self, serial, exe="adb"):
+    def __init__(self, serial, exe="adb", *, timeout=12):
         if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", serial):
             raise ValueError("invalid adb transport selector")
         self.cmd = [exe, "-P", "5037", "-s", serial]
+        self.timeout = timeout
 
     def shell(self, command, allow_partial=False):
-        result = subprocess.run(self.cmd + ["shell", command], capture_output=True, timeout=12)
+        result = subprocess.run(self.cmd + ["shell", command], capture_output=True,
+                                timeout=self.timeout)
         out = result.stdout.decode("utf-8", "replace").strip()
         if result.returncode and not (allow_partial and out):
             err = (out + " " + result.stderr.decode("utf-8", "replace")).lower()
