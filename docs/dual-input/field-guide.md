@@ -1,131 +1,168 @@
-# 实机手册
+# 普通画质模式 · 首轮实机清单
 
-[当前进度](README.md) · [编号对照](hardware.md) · [读数陷阱](deep-dive.md)
+[目标与判据](README.md) · [接口编号](hardware.md) · [响应与录像分析](latency.md) · [填写结果](#results)
 
-## 1. 一键完成首轮
+**全程保持普通画质、游戏模式关、VRR 关，A 与 B 均以 3840×2160 固定 160 Hz 开始。** 本轮分别查双输入、外部视频色键和 Android 透明层。单项失败时恢复原厂 A，继续其余项目。暂停旧版 Merak 驱动分析和无窗采集（F6）。
 
-在 B 或独立调试机上使用 Python 3.8+、已授权的 ADB（5037）和仓库根目录。A 只接 DP，播放可暂停的连续运动画面。B 接 HDMI 1，显示独立动画。先确认两路单独有画面，再保持双线连接。首轮用 A 原厂 4K160、固定刷新、SDR，B 可从 1080p60 开始。记录 OSD 时序、位深和色度。
+| 顺序 | 这一轮最少要留下什么 |
+|---|---|
+| 0 · 基线 | 原厂单路 A、B 的实际信号和画质设置，A 的 F0 快照 |
+| 1 · 双输入 | 两路独立暂停的同框录像，三种布局是否抢源、降档、遮挡 |
+| 2 · 色键 | 本机索引、全屏黑区实拍，以及是否有可用的视频色键开关 |
+| 3 · 透明层 | 三组全屏实拍、缓冲尺寸、提交率和实际更新证据 |
+| 4 · HDR 与恢复 | 同设置原厂对照、控光表现、恢复快照 |
 
-使用 JDK 17、Android SDK 34 和 build-tools 34.0.0 运行 `python -B tools/dual_input/android/build.py`，或取同一提交的 CI 产物 `MonitorDual-test`。手动安装该版本的 `tools/dual_input/android/out/MonitorDual.apk`。不带参数启动 `local.monitor.dual/.Probe` 枚举输入，记下无 parent 的 DP 编号，返回原厂 A。下例用 Windows CMD，Linux 可直接运行 Python 命令并替换地址和 HW9。
+## 0. 接线与基线
+
+- [ ] A 只接 DP，用现有可暂停的运动画面，最好带可逐帧识别的标记。无需装软件、联网或参与合成。B 接 HDMI 1，在浏览器打开[本地测试卡](../../tools/dual_input/pattern.html)，选 B 黑底前景。空格暂停，Esc 退出。全屏尺寸报错时先核对桌面与活动信号。
+- [ ] 在 B 或独立调试机的仓库根目录使用 Windows CMD、Python 3.8+ 和已授权的 ADB（5037）。若 B 全屏后无法操作命令行，可用独立调试机或另一块屏幕。把示例地址换成 `adb -P 5037 devices` 中状态为 `device` 的实际序列号。每次换一个新目录。
+- [ ] 用 JDK 17、Android SDK 34、build-tools 34.0.0 和 `ANDROID_HOME` 构建并安装诊断 APK。也可使用与探针源码匹配的 CI 产物 `MonitorDual-test`，已安装匹配版本时跳过构建和安装。
 
 ~~~bat
 set "TV=192.0.2.1:5555"
 set "D=tools\dual_input"
-set "OUT=dual-local\run01"
-set "OVERLAY=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.OverlayProbe"
+set "OUT=dual-local\normal01"
+mkdir "%OUT%"
 set "PROBE=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.Probe"
-python -B tools/dual_input/run_session.py --dry-run
-python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out dual-local/run01
+set "OVERLAY=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.OverlayProbe"
+python -B %D%\android\build.py
+adb -P 5037 -s %TV% install -r "%D%\android\out\MonitorDual.apk"
+%PROBE%
 ~~~
 
-每次复测换新目录。默认每次启动 45 秒，可用 `--seconds 120` 留足采样时间。脚本不安装、不自动连接、不改设置。按提示回车，探针轮次会启动前台 Activity，3 秒后自动采样。若 A 黑屏、无声或冻结，按返回退出并恢复原厂输入，记录异常。采样和光学测量错开。
-
-| 阶段 | 操作和读数 |
-|---|---|
-| F0 | 原厂 A 全屏，准星关，等菜单消失。Windows B 上可选运行 `host_timing.py`，保存 EDID 缓存、桌面尺寸和活动信号时序。独立调试机跳过 |
-| index | 保持 F0，先完成固件索引。相同固件复测可加 `--skip-index` |
-| F1 → F1-off | 手动开准星再关，每次等菜单消失。脚本生成 `osd-diff.json` 和两次 Merak 差分 |
-| F0+overlay | 保持原厂 A，用透明 `.OverlayProbe` 依次启动 full Canvas 和 GLES，不传 a，不创建 TvView。确认底层 A 仍在运动 |
-| F2 | 不透明 `.Probe` 用 TvView 接管 A，依次运行 off、full、small。逐轮等自动退出并确认 A 恢复 |
-| restore | 手动恢复原厂 A 全屏和准星关，再回车。核对 `compare.txt`、各轮对 F0 的差分及 full、small 对 F2-off 的差分 |
-
-每轮保存 `阶段-display.json`、`阶段.json` 和按 UTC 时间、阶段区分的 MonitorDual 日志。日志只留本轮可识别的探针消息。报告保留在本地，分享前复核脱敏。仅列出新发现的 `mtk_dbg` 文件名，内容读取仍限原白名单。DP 状态不能由 HDMI_INFO 推断，缺失、拒绝读取和未识别都记为未知。
-
-## 2. 判读与单项复测
-
-### 固件和准星
-
-`firmware.json` 包括固定目标、最多 15 个匹配的额外系统包、框架、预优化 VDEX、最多 45 个显示相关原生模块及配置路径清单。只临时拉取不超过 128 MiB 的普通二进制文件。区分 DEX 定义、引用和字面量，ELF 名称仅作线索。查看 warning 和 error，未命中不能排除接口。
-
-- 查 `TransColor`、`ColorKey` 是否作用于外部 B 视频面，排除 GOP 透明度和 G2D 内存操作。结合 `IMiTVProvider`、`xiaomi.hardware.mitv`、4K UI 白名单与 GOP/HWC 线索追踪厂商路径。
-- `osd-diff` 比较关→开→关的脱敏图层计数。合成方式变化也会造成一增一减。`controls_match=false` 先排除菜单、通知和输入变化。对照 `windows`、`sf.hwc_summary`、每层 z 和 frame_rate、`debug_info` 与视频窗口。空差分不能证明绕过 SF。
-
-### 透明层与刷新率
-
-以下命令按需逐条运行，等上一轮退出。首轮基线默认 `renderer=canvas`、`rate=0`、`format=rgba8`。整轮复测可给脚本加 `--rate 160`。仅叠加层发出帧率请求，系统可能不采纳。先单独换渲染器，再加速率请求，最后单独换格式。
+- [ ] 查 `parent=false` 的输入，按返回退出。用单线或逐口切换核实 DP 和 HDMI 1 的身份，把下方 HW9、HW5 换成本机编号。记录型号、完整固件号、内核、端口和线材。两线接好后分别用原厂播放器看 B、A，最后留在 A。
+- [ ] 拍下两路原厂单独显示时的 OSD 和相同位置的细节，记录分辨率、实际刷新率、RGB/YCbCr、范围、色度、位深、亮度、HDR 与分区控光档位。避免控光工具自动切换。记下起始设置，先建立 SDR 基线，随后必须做第 4 节的 HDR 对照。若单路已达不到目标，标出该限制，别归因于并发。
+- [ ] 等原厂 A 的菜单消失，保存 F0。最后一行仅在 Windows B 运行，记录桌面与活动信号，核对对应输出。EDID 缓存和 HDMI 状态无法确认 DP 的实际时序。
 
 ~~~bat
-%OVERLAY% --es overlay full --es renderer canvas
-%OVERLAY% --es overlay full --es renderer gles
-%OVERLAY% --es overlay full --es renderer gles --ef rate 160
-%OVERLAY% --es overlay full --es renderer gles --ef rate 160 --es format rgba10
-%PROBE% --es a HW9 --es layout full --es overlay small
+set "A=HW9"
+set "B=HW5"
+python -B %D%\probe.py snap --serial %TV% "%OUT%\F0.json"
+python -B %D%\host_timing.py > "%OUT%\B-timing.json"
 ~~~
 
-- **像素**　full 请求 3840×2160，small 固定 512×128 缓冲。若面板 4K、逻辑屏 1080p，small 布局应为 256×64。日志中的物理覆盖是估算值，核对实际 buffer、sourceCrop、displayFrame、变换、1:1 和 DEVICE，再微距检查四角及横纵 1px 梳齿。梳齿黑线刻意不透明。灰阶 1、8、16 和红、蓝、白须可辨。
-- **刷新**　比较当前及支持模式、root 逻辑尺寸、SF 合成率、每层请求、退出日志的 `submit_fps`、回调间隔与绘制提交耗时中位数/P95。GLES 用透明清屏和裁剪矩形，省去 Canvas 锁定与帧号文字。用固定曝光高速录像同框记录翻转块、移动块和 A。偶数跳帧可漏掉翻转，单靠提交率或面板档位无法证明 160 次独立更新。
-- **A 的代价**　F0 对 F1 看原厂准星，F0 对 F0+overlay 看透明 Activity，F0 对 F2-off 看接管，F2-off 对 full、small 看面积。逐组核对视频窗口、`rwdiff`、同步、重训、跳帧和[光学延迟中位数/P95](latency.md)。`rwdiff=0` 单独不能证明低延迟。
+### 每轮如何留证
 
-### VRR 与 HDR 复测
-
-每项先留同设置的 F0，再逐轮复测，最后核对目标组合与恢复。
-
-1. **A 开 VRR** 时让 A 帧率波动，核对 `frame_sync_status` 持续锁定，面板刷新率随 A 变化。若 SF 将其拉成固定 FreeRun，则未通过。
-2. **A 开 HDR10 和 Mini-LED 分区控光** 时使用相同亮暗场景，核对色域、亮度无回落，分区控光无异常。保持同一渲染器和速率，用 `format=rgba10` 对照 rgba8。10 位缓冲本身不能证明 HDR 保留。
-
-### B 全屏验收与止损
-
-`overlay=full` 测的是屏内自绘层。确认四角和中心同时翻转，白块横向、青块纵向均抵达两端，移走后旧位置完全透出 A。若只有 `small` 通过，记录两组提交耗时、缩放与 A 延迟差异，**全屏仍未通过**。
-
-1. **真实 B 内容。** 有合成路径后，在 B 的 3840×2160 桌面全屏打开[测试卡](../../tools/dual_input/pattern.html)选 B。检查四角、九处十字、移动块、近黑色和帧号。B 随机暂停时 A 应继续运动。纯黑露出 A，非黑原色保留。再用分散于全屏的文字、线框和大面积同时变化的画面复测，不能只跑稀疏样本。
-2. **DXGI 候选。** B 始终取完整桌面，首帧和失步恢复时同步全图。增量传输须覆盖任意坐标的移动、写入及变回纯黑的清除，按同一帧提交完整合成结果。核对源端新帧、传输积压、屏端提交、光学更新和端到端延迟。虚拟显示模式、提交 FPS 都不能单独证明 160 Hz。每色 5 位的 ARGB1555 无法保留全部 8 位原色。
-3. **常规层未达标。** 排除 F2 接管与提交瓶颈，再核实 C1。C2 需有本机全屏图层的可用接口、资源归属、格式、尺寸、透明混合以及与 A 共存的证据。`GOP0～4` 是候选能力字段，不能据此推算空闲平面。系统 UID、静态准星或面板 160 Hz 也不能证明图层可独立更新 160 次。这里只做只读核查，不写驱动。
-
-按[选路判据](README.md)优先验证合格的双视频面直连，其次验证 DXGI 与全屏层组合。若各路径均不能满足双路 4K160、精确抠黑及 A 无退化，停止投入 F6。缺少证据的项目保留为未知。
-
-<a id="f6"></a>
-
-## 3. 仍需 HDMI 直采时验证 F6
-
-**现有脚本不会启动 F6。** 找不到[绑定并保持 B 的入口](deep-dive.md#sub)时，记录缺口，转到第 4 节做辅助诊断。若有匹配固件的可用接口，保持 A 原厂全屏，只向 B 请求小区域或低频采集，关闭自动回退。
-
-1. 先在同一时间轴记录 A 的屏摄和 B 的实际采样。B 使用可识别标记，4K 时可在 B 打开[测试卡](../../tools/dual_input/pattern.html)选 B，按空格暂停。
-2. 不规则地暂停、恢复 B，再单独暂停 A。采样应只随 B 变化。检查 A 无冻结、抢源或重训。确认视频面没增加，另记是否曾先建 B 窗口再撤销。
-3. 下列命令只记录状态。第一组在采集期间执行，接着停掉 B 采集，保持 A 全屏再执行第二组。
+下文每条 `%PROBE%` 或 `%OVERLAY%` 命令单独执行。**不要整组粘贴。** 启动后等画面稳定，双窗等 B 出现或记下超时。录像和 ADB 采样错开。按下面示例给每轮换一个 `TAG`，活动期间采快照，退出后再存日志和比较。若黑屏、冻结或无声，按返回并恢复原厂 A，记下故障和是否恢复。启动前后核实模式未变。
 
 ~~~bat
-python -B %D%\probe.py snap --serial %TV% "%OUT%\capturing.json"
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F6.json"
+set "TAG=split"
+python -B %D%\probe.py snap --serial %TV% "%OUT%\%TAG%.json"
 ~~~
 
 ~~~bat
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\return.json"
-python -B %D%\probe.py compare "%OUT%\F0-display.json" "%OUT%\capturing.json"
-python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F6.json"
-python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\return.json"
+adb -P 5037 -s %TV% logcat -d -v epoch -s MonitorDual:I > "%OUT%\%TAG%.log"
+python -B %D%\probe.py compare "%OUT%\F0.json" "%OUT%\%TAG%.json"
 ~~~
 
-若看不到视频面数量，只能报告“面板显示 A，同时读到 B”，保留隐藏窗口的可能。若能直接按视频源色键合成，则单独验证前景和 A 的连续更新，无需等到有可导出的 B 缓冲。
+如果需要对照 `rwdiff` 或窗口数量，可以在 F0 和对应轮次额外用 `merak_delta.py snap` 只读记录本机状态，分别设置 `set "TAG=F0"` 和该轮标签。仅在两份文件都有时运行第二行，跳过缺失字段。此项不涉及旧版代码推演。
+
+~~~bat
+python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\%TAG%-nodes.json"
+python -B %D%\merak_delta.py diff "%OUT%\F0-nodes.json" "%OUT%\%TAG%-nodes.json"
+~~~
+
+日志可能含旧轮次，按时间、`duration_s` 和 `layout` 区分。快照独占新文件，日志重定向会覆盖同名文件。原始记录留在本地，分享前脱敏。读不到、超时、设置自动改变或证据不足的项目记为未知并说明原因。
 
 <a id="delta"></a>
 
-## 4. 可见窗口对照，按需运行
+## 1. 两路能否同时显示不同的运动画面
 
-沿用第 1 节安装的探针和 PROBE 变量。按本机枚举替换 HW9、HW5。下面三次启动要逐条执行，每轮结束再开下一轮。第三条为双窗初筛。
-
-~~~bat
-%PROBE% --es a HW9
-%PROBE% --es a HW5
-%PROBE% --es a HW9 --es b HW5 --es layout split --ei seconds 120
-~~~
-
-A 连续就绪 5 秒后请求 B。若 25 秒内未达条件，测试结束。退到后台会释放两路。双窗时分别暂停两台电脑的画面，拍到另一幅继续运动。按时间区分历史日志。
+先做探针单路对照，再逐条测双窗。每轮退出并恢复 A 后再启动下一条。
 
 ~~~bat
-adb -P 5037 -s %TV% logcat -d -s MonitorDual:I
+%PROBE% --es a %A% --es layout full --ei seconds 120
+%PROBE% --es a %B% --es layout full --ei seconds 120
+%PROBE% --es a %A% --es b %B% --es layout split --ei seconds 120
+%PROBE% --es a %A% --es b %B% --es layout pip --ei seconds 120
+%PROBE% --es a %A% --es b %B% --es layout full --ei seconds 120
 ~~~
 
-| 对照 | 能回答的问题 |
-|---|---|
-| F0 原厂全屏 → F1 仅加原厂准星 | 普通 OSD 是否改变 A 的路径 |
-| F0 → F2 仅探针 A 全屏 | 应用接管 A 是否有影响 |
-| F2 → F4 将双窗命令的 split 换成 pip | 保持 A 全屏时，新增 B 窗口有何影响 |
-| split 与 full | 前者从开始就缩小 A，后者可能完全遮住 A。都不能证明无窗采集 |
+- [ ] **A-only / B-only**　单路参数均为 `a`。比较原厂与探针，排除 TvView 接管本身导致的降档、黑屏或画质变化。
+- [ ] **split**　两窗都缩小。先同时运动，再暂停 B 看 A，恢复后暂停 A 看 B，最后两路恢复。同框录像。两路能分别暂停且另一侧继续，才确认该布局下可见并发。
+- [ ] **pip**　A 保持全屏，B 在右下角。重复独立暂停，检查 A 是否降档、被抢源、重训或卡住。分屏和小窗都无法证明双路全屏逐像素合成。
+- [ ] **full**　两个全屏窗口重叠。检查前后顺序、遮挡和 B 黑区。若只能看见 B，记为“B 遮挡，A 更新未知”。退出后看到 A 恢复也不能证明遮挡期间 A 一直在动。
 
-各轮可复用第 3 节的快照命令，按组改名。失败时换 HDMI 2、交换角色并检查单路能否恢复。
+双窗要等 A 连续就绪 5 秒才请求 B。若 25 秒内未满足条件，先查 `B_requested`。为 false 时本次未试到 B。`available`、`A_losses`、`callback_overlap_max_ms` 仅记录回调，不能代替画面证据。
 
-## 5. 证实并发后再提高 B 的速率
+目标档失败时保持 A 为 4K160，仅将 B 逐档降至 4K144、120、60，必要时用 1080p60 做连通性对照。每档先验 B 单路，再复测失败布局。可换 HDMI 2 并重新核对编号。记录最高实测成功档和失败档，恢复 B 到 4K160。任何降档结果都不计作目标通过。
 
-保持 A 为 4K160，将 B 逐档升到 4K60、120、144、160。每档对照单路和并发，记录实际链路、丢帧、最长冻结、色度和同步变化。每档都检查整幅四角、中心和单像素细线。
+## 2. 外部 B 视频层是否支持精确色键
 
-纯黑应透出 A，非黑码值 1、8、9、16 和红、蓝、白均应保留。核验 A 的[实际延迟](latency.md)、画质、HDR 和 VRR。最终配置连续复测 300 秒，分别记录 A、B 的独立更新。缺少内容或测量证据的指标留作未知。
+- [ ] 回到原厂 A，运行一次本机只读索引。同一固件可复用结果，记录扫描错误和覆盖缺口。
+
+~~~bat
+python -B %D%\index_device.py --serial %TV% "%OUT%\firmware.json"
+findstr /i "TransColor ColorKey Color_Key ChromaKey Chroma_Key LumaKey Luma_Key" "%OUT%\firmware.json"
+~~~
+
+- [ ] 区分接口定义、引用、字符串和原生符号。核对作用对象是否为外部 HDMI 的 B 视频面。GOP 图形透明、G2D 内存操作、亮度阈值、全局透明度都不足以证明精确 RGB 源色键。未命中也不能排除支持。
+- [ ] 对照第 1 节 `full` 的默认画面。**现有探针只排布窗口，不能开启视频色键。** 若没有可验证的原厂入口，填“默认表现 + 接口未验证”，继续第 3 节。不要把普通遮挡判成硬件不支持。
+- [ ] 若本机已有可操作、明确针对 B 的色键入口，保持其他设置一致，分别拍关→开→关，退出时恢复原值。B 暂停，确认纯黑区透出运动的 A，非黑区不随 A 变化。恢复 B 后检查扫过边缘及离开旧位置时有无残留。遮挡和局部透底需分别记录。
+- [ ] 对照 B 单路与合成画面。测试卡含灰阶 0、1、8、9、16、深蓝、红和白。仅 RGB(0,0,0) 全透，其余原色不透。核对两端范围与色彩转换，避免近黑被压成零。相机和目测只做初筛，缺少可校验的像素数据时，精确性记未知。最终仍需单通道码值 1 等边界样本。
+
+## 3. Android 全屏透明层能显示多大、更新多快
+
+- [ ] 恢复原厂 A 全屏并保持运动。使用透明 Activity，不传 `a` 或 `b`，不接管视频。先比较两种渲染器，再只改 GLES 的速率请求。即使双窗失败也要做这组。
+
+~~~bat
+%OVERLAY% --es overlay full --es renderer canvas --ei seconds 120
+%OVERLAY% --es overlay full --es renderer gles --ei seconds 120
+%OVERLAY% --es overlay full --es renderer gles --ef rate 160 --ei seconds 120
+~~~
+
+- [ ] **覆盖与缩放**　记录 `mode`、`root`、`surface`、实际 buffer、sourceCrop、displayFrame、变换和 HWC 合成方式。微距核对四角、中心和横纵 1 px 梳齿。确认白块和青块扫到两端，旧位置完整露出 A。黑色梳齿故意不透明，这里测的是 alpha 混合，与 HDMI 视频抠黑分开判读。
+- [ ] **更新率**　保存退出时的 `submit_fps`、回调间隔和绘制提交耗时中位数/P95。用固定曝光高速录像同框拍 A、移动块与翻转块，Canvas 可另读帧号，GLES 无帧号。偶数跳帧可能被翻转块漏掉。`rate 160` 只是请求，面板档位、提交率和 SurfaceFlinger 合成率均不能证明实际每秒更新 160 次。
+- [ ] **受限时的对照**　必要时在同一渲染器下将 `full` 换为 `small`（512×128），区别面积与提交瓶颈。可再用下列命令区分 TvView 接管 A 的影响。小层或准星通过不能代表全屏达标。
+
+~~~bat
+%PROBE% --es a %A% --es layout full --es overlay off --ei seconds 120
+%PROBE% --es a %A% --es layout full --es overlay full --es renderer gles --ei seconds 120
+~~~
+
+[run_session.py](../../tools/dual_input/run_session.py) 可选用于批量复查透明层、准星和接管差异。它会提示开关准星，若需要开启游戏模式，直接沿用上面的单项命令。脚本不测双输入，也不启用视频色键。预演用 `python -B tools/dual_input/run_session.py --dry-run`。
+
+## 4. HDR、Mini-LED 与最终恢复
+
+- [ ] A 开启 HDR，保留日常 Mini-LED 分区控光档位。复核普通模式、两个开关均关、固定 4K160。重拍原厂 HDR 亮暗场景，另存 `F0-HDR.json`。每轮使用新标签（如 `pip-HDR`），比较命令中的 `F0.json` 换成 `F0-HDR.json`。
+
+~~~bat
+python -B %D%\probe.py snap --serial %TV% "%OUT%\F0-HDR.json"
+~~~
+
+- [ ] 复测可用的双窗、色键及透明层配置。保持相同内容、曝光和 OSD 参数，比较高光细节、暗部、色偏、亮度、文字细线、局部亮暗区响应和光晕。检查 A 有没有退出 HDR、位深或色度回落、控光失效。缺少可比测量时注明观察范围。
+- [ ] 透明层在 HDR 下单独比较以下两轮。10 位缓冲或 HDR 标识不能单独证明原厂画质保留。
+
+~~~bat
+%OVERLAY% --es overlay full --es renderer gles --ef rate 160 --es format rgba8 --ei seconds 120
+%OVERLAY% --es overlay full --es renderer gles --ef rate 160 --es format rgba10 --ei seconds 120
+~~~
+
+- [ ] 退出探针，恢复原厂输入、原 HDR 和分区控光设置，检查画面、声音和时序。若恢复到 HDR，下方最后一行改用 `F0-HDR.json`。与同设置 F0 对照，记录新增掉帧、重复帧、最长冻结和可测的响应变化。`FreeRun`、`frame_sync_status` 和 `rwdiff` 只作诊断，均无单项否决权，不要求 `rwdiff=0`。
+
+~~~bat
+python -B %D%\probe.py snap --serial %TV% "%OUT%\restore.json"
+python -B %D%\probe.py compare "%OUT%\F0.json" "%OUT%\restore.json"
+~~~
+
+<a id="results"></a>
+
+## 5. 首轮记录表
+
+记录日期、固件、测试包版本、接线和普通画质预设。每行写实测值或“未知 + 原因”，SDR、HDR 和每个降档对照分行保存。结论只适用于该输入、布局、格式和固件。
+
+| 轮次 | 输入时序与实际覆盖 | 屏摄更新与异常 | 画质、HDR、控光 | 结论与证据文件 |
+|---|---|---|---|---|
+| F0 / 原厂 B | | | | |
+| A-only / B-only | | | | |
+| split / pip | | | | |
+| full / 视频色键 | | | | |
+| Canvas / GLES / 请求 160 | | | | |
+| HDR 基线 / 候选复测 / rgba8 与 rgba10 | | | | |
+| restore | | | | |
+
+**最终验收另做。** 只有真实 B 与 A 同时全屏合成后，才核对双路逐像素对齐、精确抠黑和持续更新。用 A 已有的已知坐标参照与 B 的九处十字、四角、中心、1 px 细线核验，缺少 A 参照时对齐记未知。还要覆盖分散文字、线框和大面积同时变化。用[高速录像和光学分析](latency.md)分别核实两路实际更新，目标配置连续观察至少 300 秒。回调、屏内自绘或仅见一侧帧号均不足以宣布双路 4K160 通过。
+
+<a id="f6"></a>
+
+[旧版采集记录（已暂停）](deep-dive.md)仅供追溯。

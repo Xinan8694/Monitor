@@ -1,6 +1,6 @@
 # 机型、接线与证据
 
-[当前进度](README.md) · [驱动线索](deep-dive.md) · [实机手册](field-guide.md)
+[当前进度](README.md) · [旧版资料（暂停）](deep-dive.md) · [实机手册](field-guide.md)
 
 ## 先确认设备
 
@@ -27,10 +27,8 @@
 | 异机 · [SharpCapture](https://github.com/08Robfin/SharpCapture/blob/01906325162dfa0947507370ee855617f9ce3fed/app.py#L168-L174) | 指定 HDMI 与切换电视前台分开控制 | [实测记录](https://github.com/08Robfin/SharpCapture/blob/01906325162dfa0947507370ee855617f9ce3fed/agents/HANDOFF.md#L202-L213)未证明另一口一直在显示 |
 | 异机 · [TCL](https://github.com/PatrikTheDev/HyperionCapture/blob/055e515b55af24aa6b00d9f46c964c694d21e80f/docs/mediatek-tv/findings.md#L269-L275) | 菜单在前台时源采集超时，输出采集可含 OSD | [自动回退](https://github.com/PatrikTheDev/HyperionCapture/blob/055e515b55af24aa6b00d9f46c964c694d21e80f/crates/mtk-capture/src/android.rs#L606-L632)可能把整屏当成副路，必须记录真实点位 |
 
-## 什么新材料值得查
+## 本轮记录什么
 
-- 同版设备树或板图能否把 DP 和 HDMI 追到两个同时工作的接收路径。共享解压器只有在两路均需 DSC、只能服务一流且没有其他路径时才足以否定目标模式。
-- 同版厂商驱动或服务能否给 B 单独分配资源。检查无 Surface 时是否停流，以及采集请求能否维持接收。
-- 同型号录像与日志能否对齐 A 的显示、B 的独立内容和实际视频面数量。记录来源、固件、接线、现象及未能确认的部分。
+按[首轮清单](field-guide.md)记录本机固件、接线、普通画质设置、两路活动时序和各布局的独立运动证据。把本机外部视频色键入口、Android 自绘透明层分别记录。旧版驱动与无窗采集研究已暂停。
 
 旧资料按需查阅 [型号与固件](https://github.com/Xinan8694/Monitor/blob/403b867a6e419b4de4ce9513a1320051889e6990/docs/dual-input/deep-dive.md#firmware)、[历史中间件](https://github.com/Xinan8694/Monitor/blob/403b867a6e419b4de4ce9513a1320051889e6990/docs/dual-input/hardware.md#L39-L52)、[带宽与时钟估算](https://github.com/Xinan8694/Monitor/blob/403b867a6e419b4de4ce9513a1320051889e6990/docs/dual-input/hardware.md#L74-L79)。
