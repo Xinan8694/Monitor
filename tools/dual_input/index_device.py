@@ -1,4 +1,4 @@
-"""Use authorized adb to index public system TV packages. Keep only local name reports."""
+"""Use authorized adb to index system TV packages, frameworks and display libraries. Keep only local name reports."""
 import argparse
 import json
 from pathlib import Path
@@ -13,13 +13,17 @@ from probe import Adb
 
 PACKAGES = ("com.mediatek.tvinput", "mitv.service", "com.xiaomi.mitv.tvplayer")
 FIXED = ("/system/framework/mitvmiddlewareimpl.jar",
-         "/system_ext/priv-app/TvServices/TvServices.apk")
+         "/system_ext/priv-app/TvServices/TvServices.apk",
+         "/system/framework/framework.jar", "/system/framework/services.jar")
+LIB_DIRS = ("/vendor/lib64/hw", "/vendor/lib64", "/system_ext/lib64")
+LIB_LIMIT = 30
+LIB_MATCH = re.compile(r"hwcomposer|mtk.*tv|mediatek.*tv|tvinput|srccap|dip|g2d|drm|pq|display", re.I)
 BASE = r"/(?:system|system_ext|product|vendor|odm)"
 
 
 def apk_paths(raw):
     return [s[8:] for s in raw.splitlines() if re.fullmatch(
-        r"package:" + BASE + r"/(?:priv-app|app)/(?:[A-Za-z0-9_+-][\w.+-]*/)*[\w+-][\w.+-]*\.apk", s)]
+        r"package:" + BASE + r"/(?:priv-app|app)/(?:[A-Za-z0-9_+-][\w.+-]*/)*[\w+-][\w.+-]*\.apk", s, re.ASCII)]
 
 
 def collect(adb):
@@ -36,14 +40,28 @@ def collect(adb):
     for folder in ("/system/framework", "/system_ext/framework", "/vendor/framework"):
         try:
             for name in adb.shell("ls " + folder).splitlines():
-                if re.fullmatch(r"[A-Za-z0-9_][\w.-]*\.jar", name) and re.search(
+                if re.fullmatch(r"[A-Za-z0-9_][\w.-]*\.jar", name, re.ASCII) and re.search(
                         r"twoworlds|mediatek.*tv|mtk.*tv|tvinput|mitvmiddleware", name, re.I):
                     found.add(folder + "/" + name)
         except (RuntimeError, subprocess.TimeoutExpired):
             results[folder] = {"error": "not listed"}
+    libraries = []
+    for folder in LIB_DIRS:
+        try:
+            names = adb.shell("ls -1 " + folder).splitlines()
+            libraries.extend(folder + "/" + n for n in sorted(set(names))
+                             if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so", n)
+                             and LIB_MATCH.search(n))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            results[folder] = {"error": "not listed"}
+    if len(libraries) > LIB_LIMIT:
+        results["libraries"] = {"warning": "scanning first %d of %d" % (LIB_LIMIT, len(libraries))}
+    found.update(libraries[:LIB_LIMIT])
     for path in sorted(found):
         try:
-            if not 0 < int(adb.shell("stat -c %s " + path)) <= LIMIT:
+            # Android toybox ls: mode links uid gid bytes ... . Reject symlinks before pull.
+            fields = adb.shell("ls -ldn " + path).split()
+            if not fields[0].startswith("-") or not 0 < int(fields[4]) <= LIMIT:
                 raise ValueError("size")
             with tempfile.TemporaryDirectory() as folder:
                 local = Path(folder) / path.rsplit("/", 1)[-1]

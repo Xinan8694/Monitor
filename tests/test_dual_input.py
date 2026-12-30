@@ -1,6 +1,7 @@
 """Fixtures are synthetic unless they explicitly read the project's bundled helper."""
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,34 @@ Refresh Rate(mHz)       159998\t       160000
 FRL Rate               12G 4CH\t       Legacy
 Dsc FSM                   RUN\t         INIT
 """
+DISPLAY = """DisplayDeviceInfo{"SECRET": uniqueId="local:123456789", 3840 x 2160, modeId 2, renderFrameRate 60.0, defaultModeId 1, supportedModes [{id=1, width=1920, height=1080, fps=60.0, alternativeRefreshRates=[120.0]}, {id=2, width=3840, height=2160, fps=159.998}], FLAG_DEFAULT_DISPLAY}
+  mActiveModeId=2
+  mDefaultModeId=1
+  mBaseDisplayInfo=DisplayInfo{"SECRET", displayId 0, real 1920 x 1080, mode 2}
+DisplayDeviceInfo{"other": 800 x 600, modeId 3, supportedModes [{id=3, width=800, height=600, fps=75.0}]}
+account=SECRET serial=123456789
+"""
+SF = """Display 123456789
+    activeMode={fps=120.00 Hz, mode={id=1}}
+Display 123456789 (physical, "SECRET")
+   Composition Display State:
+    displaySpace=ProjectionSpace{bounds=3840x2160}
+   Composition RenderSurface State:
+    size=[1920 1080] ANativeWindow=0xbeef
+   2 Layers
+  - Output Layer 0xbeef(SurfaceView[local.monitor.dual/.Probe]#SECRET)
+    displayFrame=[0 0 3840 2160] sourceCrop=[0.0 0.0 3840.0 2160.0] bufferTransform=NONE (0)
+    hwc: layer=0xbeef composition=DEVICE (2) mIs4KLayer=true
+  - Output Layer 0x12(private.SECRET/account@SECRET#123456789)
+    buffer=1920x1080 sourceCrop=[0, 0, 1920, 1080] displayFrame=[0, 0, 3840, 2160]
+    hwc=CLIENT transform=ROT_0 mtk_4k=0 secret=SECRET
+Composition layers
+* Layer 0x23 (SurfaceView[local.monitor.dual/.Probe]#SECRET)
+    geomBufferSize=[0 0 3840 2160] geomContentCrop=[0 0 0 0]
+Offscreen Layers
+* Layer 0x44 (SECRET)
+    visible=false hwc=SOLID_COLOR
+"""
 DBG = "/sys/devices/platform/mtk_srccap0/mtk_dbg"
 
 
@@ -47,18 +76,102 @@ class MonitorFixture:
             return DBG+"/hdmirx/HDMI_INFO\n/private/file"
         if command.startswith("cat "+DBG):
             return RX
+        if command == "dumpsys display":
+            return DISPLAY
+        if command == "dumpsys SurfaceFlinger":
+            return SF
         if command == "dumpsys tv_input":
             return TV
+        if command == "getprop ro.vendor.support.4ksurfacescale":
+            return "SECRET"
+        if command == "getprop ro.surface_flinger.max_graphics_width":
+            return "3840"
         if command == "getprop ro.product.unique":
             return "sensitive-MTK9655-SECRET"
         if command.startswith("pm path"):
             return "package:/data/app/local.apk"
-        if command.startswith("stat"):
-            return "13"
+        if command.startswith("ls -ldn "):
+            return "-rw-r--r-- 1 0 0 13 file"
         raise RuntimeError("unavailable")
 
 
 class ProbeTests(unittest.TestCase):
+    def test_display_active_mode_and_redaction(self):
+        d = probe.display_modes(DISPLAY)
+        self.assertEqual(d["physical"], [3840, 2160])
+        self.assertEqual(d["logical"], [1920, 1080])
+        self.assertEqual(d["active"], [3840, 2160])
+        self.assertEqual(d["render_hz"], 60)
+        self.assertEqual((d["mDefaultModeId"], d["activeModeId"], d["refresh_hz"]), (1, 2, 159.998))
+        self.assertEqual(d["supportedModes"], [
+            {"id": 1, "width": 1920, "height": 1080, "fps": 60},
+            {"id": 2, "width": 3840, "height": 2160, "fps": 159.998}])
+        self.assertNotRegex(json.dumps(d), "SECRET|123456789")
+        self.assertEqual(probe.display_modes("account=SECRET"), {})
+        self.assertNotIn("refresh_hz", probe.display_modes("mDefaultModeId=1"))
+
+    def test_viewport_and_current_rate_only(self):
+        d = probe.display_modes("DisplayViewport{displayId=0, uniqueId='SECRET', "
+                                "logicalFrame=Rect(0, 0 - 1920, 1080), "
+                                "physicalFrame=Rect(0, 0 - 3840, 2160)}\n"
+                                "supportedModes=[{id=2, width=3840, height=2160, refreshRate=160}]")
+        self.assertEqual((d["physical"], d["logical"]), ([3840, 2160], [1920, 1080]))
+        self.assertNotIn("refresh_hz", d)
+
+    def test_frontend_request_is_not_hwc_and_offscreen_is_not_visible(self):
+        sf = probe.sf_layers("""Composition layers
+* Layer 0x10 (SurfaceView#SECRET)
+    geomBufferSize=[0 0 512 128] composition type=DEVICE (2)
+Offscreen Layers
+* Layer 0x11 (TVPlayer)
+    hwc=DEVICE
+Display 1 (virtual, "SECRET")
+   Composition Display State:
+   size=[1280 720]
+   - Output Layer 0x01 (SECRET)
+      hwc=DEVICE
+Display 2 (physical, "SECRET")
+   Composition Display 3840x2160 @160Hz
+   - Output Layer 0x12(SurfaceView#SECRET)
+      hwc: layer=0x42 composition=CLIENT (1)
+      sourceCrop=[0,0][512,128] displayFrame=Rect(100, 200 - 612, 328)
+""")
+        self.assertEqual((sf["size"], sf["refresh_hz"]), ([3840, 2160], 160))
+        layer, = sf["layers"]
+        self.assertEqual((layer["buffer"], layer["hwc"], layer["scale"]), ([512, 128], "CLIENT", [1, 1]))
+
+    def test_sf_join_crop_scale_and_redaction(self):
+        sf = probe.sf_layers(SF)
+        self.assertEqual((sf["size"], sf["refresh_hz"]), ([3840, 2160], 120))
+        self.assertEqual(sf["render_size"], [1920, 1080])
+        full, scaled = sf["layers"]
+        self.assertEqual(full["name"], "local.monitor.dual")
+        self.assertEqual(full["buffer"], [3840, 2160])
+        self.assertEqual(full["sourceCrop"], full["displayFrame"])
+        self.assertEqual((full["hwc"], full["scale"], full["transform"]), ("DEVICE", [1, 1], "NONE"))
+        self.assertTrue(full["flags"]["mis4klayer"])
+        self.assertFalse(scaled["flags"]["mtk_4k"])
+        self.assertEqual((scaled["name"], scaled["hwc"], scaled["buffer"], scaled["scale"]),
+                         ("other", "CLIENT", [1920, 1080], [2, 2]))
+        self.assertNotRegex(json.dumps(sf), "SECRET|private|123456789|beef")
+        self.assertEqual(probe.sf_layers("permission denied"), {})
+
+    def test_hwc_table_no_invented_buffer_or_rate(self):
+        sf = probe.sf_layers("""Display 123 (active) HWC layers:
+ Layer name
+ Z | Window Type | Comp Type | Transform | Disp Frame | Source Crop | Frame Rate
+ Crosshair#SECRET
+ 2 | 0 | SOLID_COLOR | NONE | 0 0 500 240 | 0 0 0 0 | 60
+ SurfaceView#SECRET
+ 3 | 0 | DEVICE | ROT_90 | 0 0 128 512 | 0 0 512 128 | 120
+""")
+        solid, rotated = sf["layers"]
+        self.assertEqual(solid["hwc"], "SOLID_COLOR")
+        self.assertNotIn("scale", solid)
+        self.assertEqual(rotated["scale"], [1, 1])
+        self.assertNotIn("buffer", rotated)
+        self.assertNotIn("refresh_hz", sf)
+
     def test_state_is_not_binding(self):
         tv = probe.tv_input(TV)
         self.assertNotIn("SECRET", json.dumps(tv))
@@ -86,6 +199,13 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(report["samples"][0]["nodes"]), 1)
         self.assertEqual(report["info"]["platform_tokens"], ["MTK9655"])
         self.assertIn("ro.hardware", report["errors"])
+        self.assertIn("ro.feature.graphics_4kui", report["errors"])
+        self.assertIn("ro.vendor.support.4ksurfacescale", report["errors"])
+        self.assertEqual(report["info"]["ro.surface_flinger.max_graphics_width"], "3840")
+        self.assertEqual(report["info"]["display"], probe.display_modes(DISPLAY))
+        self.assertEqual(report["info"]["sf"], probe.sf_layers(SF))
+        self.assertEqual(device.commands.count("dumpsys SurfaceFlinger"), 1)
+        self.assertEqual(device.commands.count("dumpsys display"), 1)
         self.assertNotIn("SECRET", json.dumps(report))
         for cmd in device.commands:
             self.assertIn(cmd.split()[0], ["ls", "cat", "dumpsys", "pm", "getprop", "uname", "wm", "settings"])
@@ -109,9 +229,90 @@ class ProbeTests(unittest.TestCase):
             Path(cmd[-1]).write_bytes((ROOT/"app/MtkDirectTool.jar").read_bytes())
         run.side_effect = pull
         result = index_device.collect(MonitorFixture())
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, len(index_device.FIXED))
         self.assertIn("dex", result[index_device.FIXED[0]])
         self.assertFalse(Path(run.call_args.args[0][-1]).exists())
+
+    @mock.patch("index_device.subprocess.run")
+    def test_native_filter_size_and_preoptimized_framework(self, run):
+        device = MonitorFixture()
+        shell = device.shell
+        listings = {
+            "ls -1 /vendor/lib64/hw": "hwcomposer.mtk.so\nhwcomposer.mtk.so\ncamera.so",
+            "ls -1 /vendor/lib64": "\n".join([
+                "libMtkTv.so", "libdrm.so", "libG2D.so", "libPQ.so", "libSrccap.so",
+                "../libDisplay.so", "/data/libdip.so", "bad;libtvinput.so", "libpq.so.bak",
+                "unsafe display.so", "$(echo)pq.so", "libdisplay.so>file.so"]),
+            "ls -1 /system_ext/lib64": "libMediaTekTV.so\nlibTVInput.so\nlibDisplay.so",
+            "ls /system/framework": "mtkTV.jar\n../mtkTv.jar\nmtkTv.jar;echo",
+        }
+
+        def read(command):
+            if command in listings:
+                return listings[command]
+            if command.endswith("/libPQ.so"):
+                return "-rw-r--r-- 1 0 0 %d file" % (firmware.LIMIT + 1)
+            if command.endswith("/libdrm.so"):
+                return "lrwxrwxrwx 1 0 0 4 file -> /data/file"
+            return shell(command)
+
+        def pull(cmd, **kwargs):
+            local = Path(cmd[-1])
+            if local.suffix == ".so":
+                local.write_bytes(b"broken" if local.name == "libG2D.so" else b"\x7fELF\0set4KUI")
+            else:
+                with zipfile.ZipFile(local, "w") as archive:
+                    archive.writestr("resources.arsc", b"")
+
+        device.shell = read
+        run.side_effect = pull
+        results = index_device.collect(device)
+        paths = {c.args[0][-2] for c in run.call_args_list}
+        self.assertEqual(paths, set(index_device.FIXED) | {
+            "/system/framework/mtkTV.jar", "/vendor/lib64/hw/hwcomposer.mtk.so",
+            "/vendor/lib64/libMtkTv.so", "/vendor/lib64/libG2D.so", "/vendor/lib64/libSrccap.so",
+            "/system_ext/lib64/libMediaTekTV.so", "/system_ext/lib64/libTVInput.so",
+            "/system_ext/lib64/libDisplay.so"})
+        self.assertEqual(len(paths), run.call_count)
+        for jar in ("framework.jar", "services.jar"):
+            self.assertIn("preoptimized", results["/system/framework/" + jar]["warning"])
+        self.assertEqual(results["/vendor/lib64/libG2D.so"]["error"], "ValueError")
+        self.assertEqual(results["/vendor/lib64/libMtkTv.so"]["native_names_only"], ["set4KUI"])
+        for call in run.call_args_list:
+            self.assertFalse(Path(call.args[0][-1]).parent.exists())
+        for cmd in device.commands:
+            self.assertIn(cmd.split()[0], ("pm", "ls"))
+            self.assertNotRegex(cmd, r"\.\.|/data|;|>|\$")
+
+    @mock.patch("index_device.subprocess.run")
+    def test_native_global_limit(self, run):
+        device = MonitorFixture()
+        shell = device.shell
+        device.shell = lambda cmd: ("\n".join("libdip%d.so" % i for i in range(40))
+                                    if cmd.startswith("ls -1 ") else shell(cmd))
+        run.side_effect = OSError()
+        results = index_device.collect(device)
+        self.assertEqual(sum(p.endswith(".so") for p in results), index_device.LIB_LIMIT)
+        self.assertIn("warning", results["libraries"])
+
+    def test_display_keywords_in_dex_and_elf(self):
+        names = ["set4KUI", "4k_ui", "UhdActivity", "uhd_list", "graphics_4k", "4kSurface",
+                 "GOPHighRefresh", "HWC_4K", "HighWayPath", "TransColor", "ColorKey",
+                 "chromakey", "ICapture", "getCapturePointInfo", "CAPTURE_TV_INPUT"]
+        # Minimal DEX string table, no methods or class definitions.
+        strings = names + ["unrelated"]
+        data = bytearray(112 + 4*len(strings))
+        data[:8] = b"dex\n039\0"
+        struct.pack_into("<II", data, 56, len(strings), 112)
+        for i, value in enumerate(strings):
+            struct.pack_into("<I", data, 112+4*i, len(data))
+            data.extend(bytes([len(value)]) + value.encode() + b"\0")
+        struct.pack_into("<I", data, 32, len(data))
+        self.assertEqual(firmware.dex_index(data)["literal_candidates"], sorted(names))
+        with tempfile.TemporaryDirectory() as directory:
+            lib = Path(directory) / "libmtktv.so"
+            lib.write_bytes(b"\x7fELF\0" + b"\0".join(s.encode() for s in strings))
+            self.assertEqual(firmware.index(lib)["native_names_only"], sorted(names))
 
     def test_jar_is_not_a_dex(self):
         with tempfile.TemporaryDirectory() as folder:

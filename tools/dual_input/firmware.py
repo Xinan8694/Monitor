@@ -10,8 +10,13 @@ import zipfile
 
 LIMIT = 128 << 20
 MATCH = re.compile(
+    # Graphics policy, high refresh paths and vendor allowlists.
+    r"4k_?ui|UhdActivity|uhd_?list|graphics_?4k|4kSurface|HighWayPath|"
+    r"(?:gop|hwc).{0,24}(?:4k|high_?(?:fps|refresh)|120hz|160hz)|4k_?(?:gop|hwc)|"
+    # Color key and capture point candidates. A name alone does not identify a plane.
+    r"TransColor|Color_?Key|Chroma_?Key|Luma_?Key|ICapture|getCapturePointInfo|CAPTURE_TV_INPUT|"
     r"Multi.?View|Multi.?Win|PipPop|(?:^|_)pip(?:_|$)|[gGsS]etPip|[gGsS]etPbp|"
-    r"queryConflict|_pip_pop_|(?:start|stop)(?:Main|Sub)Video|[sS]ub(?:Input|Source|Path|Win)|WinAlpha|Color_?Key|Chroma_?Key|Luma_?Key|"
+    r"queryConflict|_pip_pop_|(?:start|stop)(?:Main|Sub)Video|[sS]ub(?:Input|Source|Path|Win)|WinAlpha|"
     r"TransparentColor|BlendMode|PixelAlpha|WindowAlpha|VideoPlane|FrameSync|"
     r"Cap.*Window|b4K2KPIP|PIP_Supported|STREAM_TYPE_INDEPENDENT|Dsc(?:Mux|Decoder|State)|HdmiRx|SrcCap|IPDMA|MGW_NUM|[sS]treamOpened|"
     r"MtkTvInputSource|setNewTvMode|AbstractTvInputSession|HDMIInputService|DpInputService|"

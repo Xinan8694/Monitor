@@ -7,9 +7,11 @@ import re
 import subprocess
 import time
 
+GRAPHICS_PROPS = ("ro.feature.graphics_4kui", "ro.surface_flinger.max_graphics_width",
+                  "ro.surface_flinger.max_graphics_height", "ro.vendor.support.4ksurfacescale")
 PROPS = ("ro.product.model", "ro.product.device", "ro.hardware", "ro.board.platform",
          "ro.soc.model", "ro.soc.manufacturer", "ro.build.display.id", "ro.build.version.sdk",
-         "ro.boot.panel_type", "vendor.display-size", "sys.inputsource.have_signal")
+         "ro.boot.panel_type", "vendor.display-size", "sys.inputsource.have_signal") + GRAPHICS_PROPS
 NODES = ("hdmirx/HDMI_INFO", "frame_sync_status", "active_port", "ipdma_count",
          "hdmi_count", "video_device_num", "mtk_drm_capability_WINDOW_NUM",
          "mtk_drm_capability_DMA_SCL_NUM", "mtk_drm_capability_MGW_NUM",
@@ -81,6 +83,189 @@ def tv_input(raw):
     return dict(inputs=inputs, connections=connections)
 
 
+SIZE = r"(\d{1,5})\s*[xX×, ]\s*(\d{1,5})\b"
+RATE = r"(\d{1,3}(?:\.\d+)?)(?=Hz\b|\b)"
+NUMBER = r"-?\d{1,6}(?:\.\d+)?"
+PAIR = "(" + NUMBER + r")[ ,\t]+(" + NUMBER + ")"
+RECT = r"(?:Rect)?[\[({ ]*" + PAIR + r"(?:[ ,\t]+| *\] *\[ *| +\- +)" + PAIR
+
+
+def dimensions(pattern, raw):
+    m = re.search(pattern + SIZE, raw, re.I)
+    if m:
+        return [int(m[1]), int(m[2])]
+
+
+def display_modes(raw):
+    """Keep only mode data for the default display, never whole DisplayInfo lines."""
+    lines = raw.splitlines()
+    devices = [s for s in lines if "DisplayDeviceInfo{" in s]
+    device = next((s for s in devices if "FLAG_DEFAULT_DISPLAY" in s),
+                  devices[0] if devices else "")
+    logical = next((s for s in lines if "DisplayInfo{" in s and
+                    re.search(r"\bdisplayId[= ]+0\b", s)), "")
+    # Ignore other devices, historical events and app-requested modes.
+    fields = "\n".join(s for s in lines if re.match(
+        r"\s*(?:m?(?:DefaultModeId|ActiveModeId|RefreshRate)|renderFrameRate|"
+        r"(?:physical|logical)(?:Size| size))\b", s, re.I))
+    result = {}
+    physical = (dimensions(r"\bphysical(?:Size| size)\s*[:=]\s*", fields) or
+                dimensions(r'"\s*[:,]\s*', device) or
+                dimensions(r"\b", device.split("supportedModes")[0].rsplit('"', 1)[-1]))
+    logical_size = (dimensions(r"\breal\s+", logical) or
+                    dimensions(r"\blogical(?:Size| size)\s*[:=]\s*", fields))
+    viewport = next((s for s in lines if "DisplayViewport{" in s and
+                     re.search(r"\bdisplayId=0\b", s)), "")
+    for key, size in (("physical", physical), ("logical", logical_size)):
+        if size:
+            result[key] = size
+            continue
+        frame = re.search(key + r"Frame\s*=\s*" + RECT, viewport)
+        if frame:
+            result[key] = [int(float(frame[i+2]) - float(frame[i])) for i in (1, 2)]
+    for key, aliases in (("activeModeId", r"m?activeModeId|modeId|mode"),
+                         ("mDefaultModeId", r"m?defaultModeId|defaultMode")):
+        m = re.search(r"\b(?:" + aliases + r")\s*[:= ]\s*(\d{1,6})\b",
+                      "\n".join([fields, device, logical]), re.I)
+        if m:
+            result[key] = int(m[1])
+    for key, field in (("refresh_hz", "m?refreshRate"), ("render_hz", "renderFrameRate")):
+        hz = re.search(r"\b" + field + r"\s*[:= ]\s*" + RATE,
+                       device.split("supportedModes")[0] + "\n" + fields, re.I)
+        if hz:
+            result[key] = float(hz[1])
+    modes = {}
+    standalone = next((s for s in lines if s.lstrip().startswith("supportedModes")), "")
+    for line in (device, logical, standalone):
+        if "supportedModes" not in line:
+            continue
+        for block in re.findall(r"\{([^{}]+)\}", line.split("supportedModes", 1)[1]):
+            values = dict(re.findall(r"\b(id|width|height|fps|refreshRate)\s*[:=]\s*"
+                                     r"(\d{1,6}(?:\.\d+)?)\b", block))
+            fps = values.get("fps", values.get("refreshRate"))
+            if fps and all(values.get(k, "").isdigit() for k in ("id", "width", "height")):
+                mode = {k: int(values[k]) for k in ("id", "width", "height")}
+                mode["fps"] = float(fps)
+                modes.setdefault(mode["id"], mode)
+    if modes:
+        result["supportedModes"] = list(modes.values())
+    active = modes.get(result.get("activeModeId"))
+    if active:
+        result["active"] = [active["width"], active["height"]]
+        result.setdefault("refresh_hz", active["fps"])
+    elif physical:
+        result["active"] = physical
+    return result
+
+
+def layer_summary(name, body):
+    # Never emit debug names, package names, handles, pointers or arbitrary vendor values.
+    label = next((s for s in ("local.monitor.dual", "TvView", "SurfaceView", "Crosshair",
+                               "TVPlayer", "Sideband", "Dim Layer", "StatusBar", "NavigationBar")
+                  if s.lower() in name.lower()), "other")
+    layer = {"name": label}
+    hwc = re.search(r"\b(?:hwc(?:CompositionType)?|composition(?:Type| type)?|type)\s*[:=]\s*"
+                    r"(DEVICE|CLIENT|SOLID_COLOR|SIDEBAND|CURSOR)\b", body, re.I)
+    if hwc:
+        layer["hwc"] = hwc[1].upper()
+    size = dimensions(r"\b(?:activeBuffer|buffer(?:Size)?)\s*[:=]\s*[\[(]?\s*", body)
+    geom = re.search(r"\bgeomBufferSize\s*=\s*" + RECT, body)
+    if geom:
+        size = [int(float(geom[i+2]) - float(geom[i])) for i in (1, 2)]
+    if size and min(size) > 0:
+        layer["buffer"] = size
+    for key in ("sourceCrop", "displayFrame"):
+        m = re.search(r"\b" + key + r"\s*[:=]\s*" + RECT, body, re.I)
+        if m:
+            layer[key] = list(map(float, m.groups()))
+    transform = re.search(r"\b(?:buffer)?transform\s*[:=]\s*"
+                          r"(NONE|IDENTITY|ROT_(?:0|90|180|270)|FLIP_[HV]|0x[0-7]|[0-7])\b", body, re.I)
+    if transform:
+        layer["transform"] = transform[1].upper()
+    if "sourceCrop" in layer and "displayFrame" in layer:
+        crop, frame = layer["sourceCrop"], layer["displayFrame"]
+        src = [crop[2]-crop[0], crop[3]-crop[1]]
+        dst = [frame[2]-frame[0], frame[3]-frame[1]]
+        if layer.get("transform") in ("ROT_90", "ROT_270", "4", "5", "6", "7", "0X4", "0X5", "0X6", "0X7"):
+            src.reverse()
+        if min(src + dst) > 0:
+            layer["scale"] = [round(d/s, 6) for d, s in zip(dst, src)]
+    for key, value in re.findall(r"\b((?:m|mtk_?)?(?:is|support|enable)?4k(?:ui|layer|surface(?:scale)?|flag)?)"
+                                 r"\s*[:=]\s*(true|false|[01])\b", body, re.I):
+        layer.setdefault("flags", {})[key.lower()] = value.lower() in ("1", "true")
+    return layer
+
+
+def sf_layers(raw):
+    """Join front-end geometry to visible outputs by exact debug name, in memory only."""
+    result, geometry, layers = {}, {}, []
+    # A front-end composition type is a request. Only the output has the HWC decision.
+    front = re.search(r"(?ms)^Composition layers\s*$(.*?)(?=^Offscreen Layers|^Display |\Z)", raw)
+    if front:
+        blocks = re.split(r"(?m)^\* Layer \S+ \((.*)\)[ \t]*$", front[1])
+        for name, body in zip(blocks[1::2], blocks[2::2]):
+            summary = layer_summary(name, body)
+            geometry[name] = {k: summary[k] for k in ("buffer", "flags") if k in summary}
+        raw = raw[:front.start()] + raw[front.end():]
+
+    # Exclude offscreen trees and virtual outputs before choosing the physical display.
+    raw = re.sub(r"(?ms)^Offscreen Layers\b.*?(?=^Display |^[ \t]*Composition Display|\Z)", "", raw)
+    raw = re.sub(r"(?ms)^Display \d+ \(virtual,.*?(?=^Display |\Z)", "", raw)
+    display = re.search(r"(?im)^[ \t]*Composition Display\b", raw)
+    if display:
+        raw_output = re.split(r"(?m)^Display |^Hardware Composer|^Composition layers", raw[display.start():], 1)[0]
+        state = re.split(r"(?im)^[ \t]*(?:\d+ Layers|[-*]?[ \t]*(?:Output )?Layer\b)", raw_output, 1)[0]
+        size = (dimensions(r"\bdisplaySpace\s*=[^\n]*?bounds[=: ]+[\[(]?", state) or
+                dimensions(r"Composition Display[^\n]*?\b", state) or
+                dimensions(r"\b(?:size|resolution)\s*[:=]\s*[\[(]?\s*", state))
+        render = dimensions(r"Composition RenderSurface State:\s*size\s*=\s*\[?", state)
+        if render:
+            result["render_size"] = render
+        if size:
+            result["size"] = size
+        hz = re.search(r"(?:\b(?:refreshRate|fps)\s*[:=]\s*|@\s*)" + RATE, state, re.I)
+        if hz:
+            result["refresh_hz"] = float(hz[1])
+    else:
+        raw_output = raw
+    if "refresh_hz" not in result:
+        hz = re.search(r"(?im)^\s*activeMode\s*[:=][^\n]*?\b(?:fps|refreshRate)\s*[:=]\s*" + RATE, raw)
+        if hz:
+            result["refresh_hz"] = float(hz[1])
+
+    header = re.compile(r"(?im)^[ \t]*(?:[-*+][ \t]*)?(?:Output )?Layer(?:[ \t]+0x[0-9a-f]+)?"
+                        r"(?:[ \t]*\((.*)\)[ \t]*$|[ :]+([^\n]+))")
+    blocks = list(header.finditer(raw_output))
+    for i, m in enumerate(blocks):
+        name = m[1] or m[2] or ""
+        end = blocks[i+1].start() if i+1 < len(blocks) else len(raw_output)
+        body = raw_output[m.end():end]
+        if m[2]:
+            # Compact vendor records may put all fields after the name on the same line.
+            body = name + "\n" + body
+        if re.search(r"\b(?:invisible|visible\s*[:=]\s*(?:false|0))\b", body, re.I):
+            continue
+        layer = layer_summary(name, body)
+        if "hwc" in layer or "displayFrame" in layer:
+            layers.append((name, layer))
+
+    # Some builds expose only the two-line HWC mini-dump (name, then Z | type | ...).
+    if not layers:
+        table = re.search(r"(?im)^Display .* \(active\) HWC layers:[ \t]*$", raw)
+        if table:
+            lines = raw[table.end():].strip().splitlines()
+            for name, row in zip(lines, lines[1:]):
+                if not row.strip():
+                    break
+                cells = [c.strip() for c in row.split("|")]
+                if len(cells) >= 6 and cells[2] in ("DEVICE", "CLIENT", "SOLID_COLOR", "SIDEBAND", "CURSOR"):
+                    body = "hwc=%s transform=%s displayFrame=%s sourceCrop=%s" % tuple(cells[2:6])
+                    layers.append((name.strip(), layer_summary(name, body)))
+    if layers:
+        result["layers"] = [{**geometry.get(name, {}), **layer} for name, layer in layers]
+    return result
+
+
 def node_value(path, raw):
     if path.endswith("/HDMI_INFO"):
         return rx_table(raw)
@@ -124,6 +309,10 @@ def snapshot(adb, label, count=3, interval=0.35):
             return ""
 
     info = {p: read(p, "getprop " + p) for p in PROPS}
+    for prop in GRAPHICS_PROPS:
+        if not re.fullmatch(r"[0-9]{1,5}|true|false|yes|no|on|off", info[prop], re.I):
+            info[prop] = ""
+            errors.setdefault(prop, "empty or unrecognized property")
     # ro.product.unique can contain other identifying information. Keep only MT model tokens.
     info["platform_tokens"] = re.findall(r"(?i)MTK?\d{4,5}",
                                         read("platform_tokens", "getprop ro.product.unique"))
@@ -131,6 +320,13 @@ def snapshot(adb, label, count=3, interval=0.35):
     info["source_setting"] = read("source_setting", "settings get system current_source_for_tvplayer")
     info["screen"] = read("screen", "wm size")
     info["dt_compatible"] = read("dt_compatible", "cat /proc/device-tree/compatible").split("\0")
+    for key, command, parse in (("display", "dumpsys display", display_modes),
+                                ("sf", "dumpsys SurfaceFlinger", sf_layers)):
+        info[key] = parse(read(key, command))
+        if not info[key]:
+            errors.setdefault(key, "unrecognized layout")
+        elif key == "sf" and not info[key].get("layers"):
+            errors.setdefault(key, "no recognized visible layers")
     inventory = {}
     for key, cmd in [
         ("modules", "ls /vendor/lib/modules /vendor_dlkm/lib/modules"),
@@ -178,6 +374,17 @@ def snapshot(adb, label, count=3, interval=0.35):
 def summary(report):
     print(report["label"], report["info"].get("ro.hardware"),
           report["info"].get("ro.build.display.id"), "unavailable:", len(report["errors"]))
+    display = report["info"].get("display", {})
+    if display:
+        modes = ["{id}:{width}x{height}@{fps:g}".format(**m) for m in display.get("supportedModes", [])]
+        print("  display", {k: v for k, v in display.items() if k != "supportedModes"}, " ".join(modes))
+    sf = report["info"].get("sf", {})
+    if sf:
+        print("  SF", sf.get("size", "?"), sf.get("refresh_hz", "?"), "Hz",
+              "render", sf.get("render_size", "?"))
+        for layer in sf.get("layers", []):
+            print("   ", layer["name"], layer.get("hwc", "?"),
+                  " ".join("%s=%s" % (k, v) for k, v in layer.items() if k not in ("name", "hwc")))
     for s in report["samples"]:
         print("  %.2f–%.2fs" % (s["start_s"], s["end_s"]),
               "bound device IDs:", [i for i, v in s["tv"]["connections"].items()
