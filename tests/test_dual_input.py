@@ -624,8 +624,11 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(out.exists())
         self.assertNotRegex(plan, r"SECRET|settings put|service call|\bpush\b|[;>]|force-stop|logcat -c")
         self.assertIn("host_timing.py", plan)
-        self.assertLess(plan.index("index_device.py"), plan.index("F1-display"))
-        self.assertIn("probe.py osd-diff", plan)
+        self.assertLess(plan.index("index_device.py"), plan.index("F0+overlay-canvas-display"))
+        self.assertIn("普通模式", plan)
+        self.assertNotRegex(plan, r"准星|F1|osd-diff")
+        for stage in ("F0+overlay-canvas", "F0+overlay-gles", "F2-off", "F2-full", "F2-small", "restore"):
+            self.assertIn("F0-to-" + stage + ".json", plan)
         self.assertIn("merak_delta.py diff", plan)
         self.assertIn("restore-display.json", plan)
         self.assertIn("probe.py compare", plan)
@@ -640,6 +643,24 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(all("--ei seconds 30" in line for line in starts))
         self.assertEqual(sum("--ef rate 160" in line for line in starts), 4)
 
+    def test_game_mode_and_crosshair_are_separate_opt_ins(self):
+        for crosshair in (False, True):
+            with self.subTest(crosshair=crosshair), contextlib.redirect_stdout(io.StringIO()) as plan:
+                args = ["--dry-run", "--mode", "game", "--skip-index"]
+                run_session.main(args + (["--crosshair"] if crosshair else []))
+                output = plan.getvalue()
+                self.assertIn("游戏模式（准星关）", output)
+                self.assertIn("手动恢复日常普通模式", output)
+                self.assertIn("F0-to-F0+overlay-canvas.json", output)
+                if not crosshair:
+                    self.assertNotRegex(output, r"开启准星|F1|osd-diff")
+                    continue
+                diff = next(line for line in output.splitlines() if "probe.py osd-diff" in line)
+                self.assertEqual([Path(p).name for p in diff.split("osd-diff ")[1].split()[:3]],
+                                 ["F0-display.json", "F1-display.json", "F1-off-display.json"])
+                for stage in ("F1", "F1-off"):
+                    self.assertEqual(output.count("F0-to-" + stage + ".json"), 1)
+
     @mock.patch("run_session.subprocess.run")
     def test_defaults_and_invalid_selectors(self, run):
         with contextlib.redirect_stdout(io.StringIO()) as plan, mock.patch("builtins.input") as prompt:
@@ -648,6 +669,8 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("index_device.py", plan.getvalue())
         self.assertIn("--ei seconds 45", plan.getvalue())
         self.assertNotIn("--ef rate", plan.getvalue())
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            run_session.main(["--serial", "TEST", "--a", "HW9", "--crosshair"])
         for flag, value in (("--serial", "box;echo"), ("--a", "HW9>out"), ("--rate", "nan"), ("--seconds", "1")):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 run_session.main(["--dry-run", flag, value])
@@ -680,7 +703,8 @@ class SessionTests(unittest.TestCase):
         run.side_effect = fake
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, "platform", "win32"), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
-            run_session.main(["--serial", "SECRET", "--a", "HW9", "--out", folder])
+            run_session.main(["--serial", "SECRET", "--a", "HW9", "--out", folder,
+                              "--mode", "game", "--crosshair"])
             self.assertNotIn("SECRET", output.getvalue())
             logs = list(Path(folder).glob("*.log"))
             self.assertEqual(len(logs), 9)

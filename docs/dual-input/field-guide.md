@@ -1,8 +1,8 @@
-# 普通画质模式 · 首轮实机清单
+# 双输入实机清单 · 普通模式优先
 
 [目标与判据](README.md) · [接口编号](hardware.md) · [响应与录像分析](latency.md) · [填写结果](results.md)
 
-**全程保持普通画质、游戏模式关、VRR 关，A 与 B 均以 3840×2160 固定 160 Hz 开始。** 本轮分别查双输入、外部视频色键和 Android 透明层。单项失败时恢复原厂 A，继续其余项目。
+**首轮用普通画质，游戏模式和准星均关。两种模式都关 VRR，A 与 B 均以 3840×2160 固定 160 Hz 开始。** 第 0～5 节先在普通模式下完成。单项失败时恢复原厂 A，继续其余项目。普通模式能达到目标就跳过[游戏模式对照](#game)。
 
 | 顺序 | 这一轮最少要留下什么 |
 |---|---|
@@ -111,18 +111,18 @@ findstr /i "TransColor ColorKey Color_Key ChromaKey Chroma_Key LumaKey Luma_Key"
 
 - [ ] **覆盖与缩放**　记录 `mode`、`root`、`surface`、实际 buffer、sourceCrop、displayFrame、变换和 HWC 合成方式。微距核对四角、中心和横纵 1 px 梳齿。确认白块和青块扫到两端，旧位置完整露出 A。黑色梳齿故意不透明，这里测的是 alpha 混合，与 HDMI 视频抠黑分开判读。
 - [ ] **更新率**　保存退出时的 `submit_fps`、回调间隔和绘制提交耗时中位数/P95。用固定曝光高速录像同框拍 A、移动块与翻转块，Canvas 可另读帧号，GLES 无帧号。偶数跳帧可能被翻转块漏掉。`rate 160` 只是请求，面板档位、提交率和 SurfaceFlinger 合成率均不能证明实际每秒更新 160 次。
-- [ ] **受限时的对照**　必要时在同一渲染器下将 `full` 换为 `small`（512×128），区别面积与提交瓶颈。可再用下列命令区分 TvView 接管 A 的影响。小层或准星通过不能代表全屏达标。
+- [ ] **受限时的对照**　必要时在同一渲染器下将 `full` 换为 `small`（512×128），区别面积与提交瓶颈。可再用下列命令区分 TvView 接管 A 的影响。小层通过不能代表全屏达标。
 
 ~~~bat
 %PROBE% --es a %A% --es layout full --es overlay off --ei seconds 120
 %PROBE% --es a %A% --es layout full --es overlay full --es renderer gles --ei seconds 120
 ~~~
 
-[run_session.py](../../tools/dual_input/run_session.py) 可选用于批量复查透明层、准星和接管差异。它会提示开关准星，若需要开启游戏模式，直接沿用上面的单项命令。脚本不测双输入，也不启用视频色键。预演用 `python -B tools/dual_input/run_session.py --dry-run`。
+[run_session.py](../../tools/dual_input/run_session.py) 可批量复查透明层和接管差异。默认按普通模式提示，跳过准星。它不切换显示器设置，不测双输入，也不启用视频色键。预演用 `python -B tools/dual_input/run_session.py --dry-run`。
 
 ## 4. HDR、Mini-LED 与最终恢复
 
-- [ ] A 开启 HDR，保留日常 Mini-LED 分区控光档位。复核普通模式、两个开关均关、固定 4K160。重拍原厂 HDR 亮暗场景，另存 `F0-HDR.json`。每轮使用新标签（如 `pip-HDR`），比较命令中的 `F0.json` 换成 `F0-HDR.json`。
+- [ ] A 开启 HDR，保留日常 Mini-LED 分区控光档位。复核本轮画质模式、VRR 关、准星关、固定 4K160。重拍原厂 HDR 亮暗场景，另存 `F0-HDR.json`。每轮使用新标签（如 `pip-HDR`），比较命令中的 `F0.json` 换成 `F0-HDR.json`。
 
 ~~~bat
 python -B %D%\probe.py snap --serial %TV% "%OUT%\F0-HDR.json"
@@ -146,6 +146,24 @@ python -B %D%\probe.py compare "%OUT%\F0.json" "%OUT%\restore.json"
 ## 5. 汇总证据
 
 将本轮观察填入[实机记录表](results.md)，分开报告双输入并发、视频层色键和 Android 透明层的结果。
+
+<a id="game"></a>
+
+## 6. 可选对照 · 仅当普通模式仍有阻碍时开启游戏模式
+
+- [ ] **记录受限项。** 写明要复测的现象，例如双窗抢源或全屏透明层降速。先排除单路信号、输入编号和测试工具问题。缺少视频色键入口仍记未知。
+- [ ] **先比较两种原厂画面。** 保留普通模式的 F0 和 F0-HDR。手动打开游戏模式，保持准星关、VRR 关和固定 4K160。换新目录（如 `dual-local\game01`），按第 0 节和第 4 节分别采集游戏模式原厂 SDR 和 HDR 基线。记录两个输入各自的设置。若无法关闭 VRR，或与普通模式相比损失画质、HDR、Mini-LED 分区控光，则该配置不满足目标。
+- [ ] **只改模式，先不开准星。** 用同一信号、内容、布局和渲染参数重复受限项。对照各自的原厂基线，再比较两种模式的结果。若限制解除，按第 1～4 节补齐候选配置的验证，保留游戏模式自己的 SDR 和 HDR 基线。
+- [ ] **按需查原厂准星。** 仅在寻找可复用叠加图层时，在游戏模式内依次测准星关、开、关。等菜单消失再采样。检查 `osd-diff.json` 中的 `controls_match`，两次关闭状态不一致时先排除菜单、通知和输入变化。发现图层只提供线索，仍需证明能显示任意位置的真实 B 像素。
+
+批量脚本的 `--mode game` 只改变提示，需手动切换显示器。以下命令二选一，沿用第 0 节变量，每次用新目录。第二条在透明层测试前增加准星对照。加 `--dry-run` 可离线预演。
+
+~~~bat
+python -B %D%\run_session.py --serial %TV% --a %A% --mode game --out dual-local\game-batch01
+python -B %D%\run_session.py --serial %TV% --a %A% --mode game --crosshair --out dual-local\game-sight01
+~~~
+
+- [ ] **恢复并核对。** 在游戏模式内关准星，退出探针，先与游戏模式 F0 比较。然后手动恢复日常普通模式、输入、HDR 和控光设置，核对 VRR 关与固定 4K160，和普通模式同设置的原厂画面对照。中途退出也要恢复。
 
 ## 最终验收
 

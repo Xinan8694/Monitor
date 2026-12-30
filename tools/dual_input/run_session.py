@@ -128,7 +128,8 @@ def session(args):
         script("merak_delta.py", "diff", out / (before + ".json"), out / (after + ".json"),
                save=out / ("%s-to-%s.json" % (before, after)))
 
-    step("F0  原厂 A 全屏，准星关，菜单消失")
+    mode = "普通模式（游戏模式关）" if args.mode == "normal" else "游戏模式（准星关）"
+    step(f"F0  手动确认{mode}，VRR 关，固定 4K 160 Hz，原厂 A 全屏，等菜单消失")
     snap("F0")
     if dry or (sys.platform == "win32" and input("在 Windows B 端采集 EDID 和时序？[y/N] ").lower() == "y"):
         print("[Windows B only]")
@@ -136,13 +137,13 @@ def session(args):
     if not args.skip_index:
         step("index  保持 F0，索引系统文件")
         script("index_device.py", *serial, out / "firmware.json")
-    step("F1  手动开启准星，等菜单消失")
-    snap("F1")
-    step("F1-off  手动关闭准星，等菜单消失")
-    snap("F1-off")
-    script("probe.py", "osd-diff", *reports.values(), save=out / "osd-diff.json")
-    diff("F0", "F1")
-    diff("F0", "F1-off")
+    if args.crosshair:
+        step("F1  保持游戏模式开启、VRR 关闭，仅手动开启准星，等菜单消失")
+        snap("F1")
+        step("F1-off  仅手动关闭准星，等菜单消失")
+        snap("F1-off")
+        script("probe.py", "osd-diff", reports["F0"], reports["F1"], reports["F1-off"],
+               save=out / "osd-diff.json")
 
     for stage, overlay, renderer in (("F0+overlay-canvas", "full", "canvas"),
                                      ("F0+overlay-gles", "full", "gles"),
@@ -155,13 +156,16 @@ def session(args):
             options += ["--ef", "rate", str(args.rate)]
         step(stage + "  确认原厂 A 已恢复，回车启动限时探针" + ("并接管 A" if stage.startswith("F2") else ""))
         snap(stage, options, overlay)
-    step("restore  退出探针后，手动恢复原厂 A 全屏、准星关")
+    step(f"restore  退出探针后，恢复原厂 A 全屏，确认仍为{mode}，VRR 关，固定 4K 160 Hz")
     snap("restore")
     script("probe.py", "compare", *reports.values(), save=out / "compare.txt")
-    for stage in list(reports)[3:]:
-        diff("F0", stage)
+    for stage in reports:
+        if stage != "F0":
+            diff("F0", stage)
     for stage in ("F2-full", "F2-small"):
         diff("F2-off", stage)
+    if args.mode == "game":
+        print("对照结束，请手动恢复日常普通模式，核对 VRR 关、4K 160 Hz、HDR 和分区控光。")
 
 
 def main(argv=None):
@@ -171,9 +175,15 @@ def main(argv=None):
     parser.add_argument("--a", help="confirmed DP hardware input, e.g. HW9")
     parser.add_argument("--seconds", type=int, default=45)
     parser.add_argument("--rate", type=float, default=0)
+    parser.add_argument("--mode", choices=("normal", "game"), default="normal",
+                        help="manually selected picture mode (default: normal). Does not change settings")
+    parser.add_argument("--crosshair", action="store_true",
+                        help="include manual off/on/off crosshair comparison in --mode game only")
     parser.add_argument("--skip-index", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.crosshair and args.mode != "game":
+        parser.error("--crosshair requires --mode game")
     if args.dry_run:
         args.serial = args.serial or "SERIAL"
         args.a = args.a or "HW9"

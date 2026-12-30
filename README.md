@@ -1,6 +1,6 @@
 # Monitor · Redmi G Pro 32U 2026
 
-项目包含两个独立部分。下方是 Windows 控光工具。双输入研究请看[普通画质模式下的双路 4K 160 Hz 计划](docs/dual-input/README.md)和[首轮实机清单](docs/dual-input/field-guide.md)。主机 A 无需安装控光工具。
+项目包含两个独立部分。下方是 Windows 控光工具。双输入研究请看[双路 4K 160 Hz 计划（普通模式优先）](docs/dual-input/README.md)和[首轮实机清单](docs/dual-input/field-guide.md)。主机 A 无需安装控光工具。
 
 ## Windows 控光
 
