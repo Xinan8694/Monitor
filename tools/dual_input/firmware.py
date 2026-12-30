@@ -13,6 +13,10 @@ MATCH = re.compile(
     # Graphics policy, high refresh paths and vendor allowlists.
     r"4k_?ui|UhdActivity|uhd_?list|graphics_?4k|4kSurface|HighWayPath|"
     r"(?:gop|hwc).{0,24}(?:4k|high_?(?:fps|refresh)|120hz|160hz)|4k_?(?:gop|hwc)|"
+    # Stock gaming OSD and plane ownership clues. No assumption of a writable interface.
+    r"cross_?hair|aim_?(?:point|sight)|game_?(?:sight|assist|osd)|fps_?(?:counter|overlay|view)|"
+    r"(?:show|display|set)_?fps|(?:drv|api|mtk|drm)_?gop|gop_?(?:gwin|flip|layer|plane)|"
+    r"utopia(?:open|ioctl)|drmMode(?:GetPlane|SetPlane|SetCursor|AtomicCommit)|"
     # Color key and capture point candidates. A name alone does not identify a plane.
     r"TransColor|Color_?Key|Chroma_?Key|Luma_?Key|ICapture|getCapturePointInfo|CAPTURE_TV_INPUT|"
     r"Multi.?View|Multi.?Win|PipPop|(?:^|_)pip(?:_|$)|[gGsS]etPip|[gGsS]etPbp|"

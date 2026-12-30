@@ -153,6 +153,7 @@ public final class Probe extends Activity {
     private final class Benchmark implements SurfaceHolder.Callback, Choreographer.FrameCallback {
         private final Choreographer clock = Choreographer.getInstance();
         private final SurfaceHolder holder;
+        private final boolean full;
         private final Paint paint = new Paint();
         private final int[] colors = {Color.rgb(1, 1, 1), Color.rgb(8, 8, 8), Color.rgb(16, 16, 16),
                                       Color.RED, Color.BLUE, Color.WHITE};
@@ -160,6 +161,7 @@ public final class Probe extends Activity {
         private long lastCallback, firstPost, lastPost;
 
         Benchmark(boolean full) {
+            this.full = full;
             SurfaceView surface = new SurfaceView(Probe.this);
             surface.setZOrderMediaOverlay(true);
             holder = surface.getHolder();
@@ -211,18 +213,28 @@ public final class Probe extends Activity {
         private void draw(Canvas c, int frame) {
             c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
             int w = c.getWidth(), h = c.getHeight();
+            int flash = (frame & 1) == 0 ? Color.WHITE : Color.BLACK;
+            if (full) {
+                // Visit both physical edges. CLEAR above must remove the preceding positions.
+                int step = Math.abs((frame - 1) % 480 - 240);
+                rect(c, (w-32)*step/240, h/3, 32, 32, Color.WHITE);
+                rect(c, w/3, (h-32)*step/240, 32, 32, Color.CYAN);
+                rect(c, w/2-16, h/2-16, 32, 32, flash);
+            }
             for (int i = 0; i < 4; i++) {
                 boolean left = (i & 1) == 0, top = (i & 2) == 0;
+                if (full) rect(c, left ? 2 : w-34, top ? 2 : h-34, 32, 32, flash);
                 rect(c, left ? 0 : w-24, top ? 0 : h-1, 24, 1, Color.WHITE);
                 rect(c, left ? 0 : w-1, top ? 0 : h-24, 1, 24, Color.WHITE);
             }
+            int x = full ? w/2-100 : 16, y = full ? h/2-24 : 16;
             for (int i = 0; i < 48; i++) {
                 int color = (i & 1) == 0 ? Color.WHITE : Color.BLACK;
-                rect(c, 16+i, 16, 1, 40, color);
-                rect(c, 76, 16+i, 40, 1, color);
+                rect(c, x+i, y, 1, 40, color);
+                rect(c, x+(full ? 152 : 60), y+i, 40, 1, color);
             }
             for (int i = 0; i < colors.length; i++) rect(c, 148+i*40, 16, 24, 24, colors[i]);
-            rect(c, 420, 16, 56, 56, (frame & 1) == 0 ? Color.WHITE : Color.BLACK);
+            rect(c, 420, 16, 56, 56, flash);
             rect(c, 148, 58, 148, 36, Color.BLACK);
             paint.setColor(Color.WHITE);
             c.drawText("#" + frame, 154, 86, paint);

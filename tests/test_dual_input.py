@@ -172,6 +172,36 @@ Display 2 (physical, "SECRET")
         self.assertNotIn("buffer", rotated)
         self.assertNotIn("refresh_hz", sf)
 
+    def test_osd_diff_uses_both_controls_and_preserves_duplicates(self):
+        def report(*layers):
+            return {"info": {"sf": {"layers": list(layers)}}}
+
+        base = {"name": "other", "hwc": "DEVICE"}
+        client = dict(base, hwc="CLIENT")
+        aim = probe.layer_summary("SurfaceView[SECRET/Cross_Hair]#abc", "hwc=DEVICE")
+        self.assertEqual(aim, {"name": "Crosshair", "hwc": "DEVICE"})
+        off = report(base, base)
+        on = report(client, base, aim)
+        change = probe.osd_diff(off, on, off)
+        self.assertTrue(change["controls_match"])
+        self.assertEqual(change["fewer_when_on"], [base])
+        self.assertCountEqual(change["more_when_on"], [aim, client])
+        drift = probe.osd_diff(off, on, report(aim, base))
+        self.assertFalse(drift["controls_match"])
+        self.assertEqual(drift["more_when_on"], [client])
+        self.assertEqual(drift["fewer_when_on"], [])
+        self.assertIn("unknown", probe.osd_diff(off, on, report()))
+        self.assertIn("unknown", probe.osd_diff({"info": {}}, on, off))
+
+    def test_osd_diff_ignores_order_and_tokens(self):
+        def report(token):
+            return {"info": {"sf": probe.sf_layers(SF.replace("SECRET", token))}}
+
+        off, on = report("one"), report("two")
+        on["info"]["sf"]["layers"].reverse()
+        self.assertEqual(probe.osd_diff(off, on, off),
+                         {"controls_match": True, "more_when_on": [], "fewer_when_on": []})
+
     def test_state_is_not_binding(self):
         tv = probe.tv_input(TV)
         self.assertNotIn("SECRET", json.dumps(tv))
@@ -297,6 +327,8 @@ Display 2 (physical, "SECRET")
 
     def test_display_keywords_in_dex_and_elf(self):
         names = ["set4KUI", "4k_ui", "UhdActivity", "uhd_list", "graphics_4k", "4kSurface",
+                 "setCrossHair", "aim_point", "GameAssist", "showFPS", "fps_counter",
+                 "MDrv_GOP_GWIN", "drvGOP", "UtopiaIoctl", "drmModeGetPlane", "drmModeSetCursor",
                  "GOPHighRefresh", "HWC_4K", "HighWayPath", "TransColor", "ColorKey",
                  "chromakey", "ICapture", "getCapturePointInfo", "CAPTURE_TV_INPUT"]
         # Minimal DEX string table, no methods or class definitions.

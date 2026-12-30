@@ -35,13 +35,36 @@ python -B %D%\index_device.py --serial %TV% "%OUT%\firmware.json"
 |---|---|
 | `TransColor`、`ColorKey`、`ChromaKey` | 是否作用于外部 B 视频面，区分 GOP 透明度、G2D 内存操作与视频源色键 |
 | `set4KUI`、`UhdActivity`、`uhd_list`、`4kSurface`、`HighWayPath`、GOP/HWC | 查调用者、包名限制和生效前后缓冲、合成及实际更新率 |
+| `CrossHair`、`AimPoint`、`GameAssist`、`FpsCounter` | 查准星和帧率计所属组件、图层创建与更新方式 |
+| `drvGOP`、`GOP_GWIN`、`UtopiaIoctl`、`drmModeGetPlane` | 核对本机实现、资源归属和全屏能力，排除仅支持光标或固定图案的接口 |
 | `ICapture`、`getCapturePointInfo`、`CAPTURE_TV_INPUT` | 区分物理源选择、启动副路、取帧和释放，排除只能抓当前屏幕的入口 |
 
 区分 DEX 定义、仅引用和字面量。ELF 只报名称线索，不能证明可调用或可持续工作。不要上传系统包。
 
-### 分开测准星、输入接管和新增图层
+### C1 原厂 A 全屏准星关→开→关
 
-先在原厂 A 全屏只打开准星，按下方采样命令记录 F1，再关准星。后面三轮用同一版探针。**仓库中的旧版 `tools/dual_input/MonitorDual.apk` 不含新增模式。** 用 JDK 17、Android SDK 34 和 build-tools 34.0.0 在仓库根目录构建，或取对应提交的 `dual-input.yml` 产物 `MonitorDual-test`，按实际位置替换安装路径。不同测试签名无法直接覆盖安装。
+保持 F0 的输入与显示设置。只开启准星，等设置菜单消失后记录 F1。随后关闭准星，等菜单消失后记录 F1-off。两轮都在安装或调谐探针之前完成。
+
+~~~bat
+python -B %D%\probe.py snap --serial %TV% "%OUT%\F1-display.json"
+python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F1.json"
+~~~
+
+~~~bat
+python -B %D%\probe.py snap --serial %TV% "%OUT%\F1-off-display.json"
+python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F1-off.json"
+python -B %D%\probe.py osd-diff "%OUT%\A.json" "%OUT%\F1-display.json" "%OUT%\F1-off-display.json"
+python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F1.json"
+python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F1-off.json"
+~~~
+
+`osd-diff` 只读本地快照，按脱敏图层摘要计数。`more_when_on` 和 `fewer_when_on` 表示相对两次关闭状态都增多或减少的摘要。同一层改变合成方式也会产生一增一减。`controls_match=false` 时先排除菜单、通知和输入变化再重测。缺数据为 `unknown`，空差分也可能是原层内容变化，不能据此认定绕过了 SurfaceFlinger。
+
+对照 `debug_info`、同步和 A 的光学延迟。若有帧率计，单独重复三轮并换文件名。图标能显示只证明该图案可见。只有可提交任意全屏内容并通过下文动态测试，才考虑复用。
+
+### F2 与全屏透明层
+
+后面三轮用同一版探针。**仓库中的旧版 `tools/dual_input/MonitorDual.apk` 不含新增模式。** 用 JDK 17、Android SDK 34 和 build-tools 34.0.0 在仓库根目录构建，或取对应提交的 `dual-input.yml` 产物 `MonitorDual-test`，按实际位置替换安装路径。不同测试签名无法直接覆盖安装。
 
 ~~~bat
 python -B %D%\android\build.py
@@ -50,18 +73,18 @@ set "PROBE=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.Probe"
 %PROBE%
 ~~~
 
-首次启动只枚举输入，按返回键退出。用无 parent 的 DP 物理输入替换 HW9。调谐会改变前台和输入会话，可能短暂黑屏或无声。以下三条**逐轮运行**，每轮确认 A 持续运动，完成采样、等待退出，再启动下一轮。不要传 `b`。默认 `overlay=off` 保留原有调谐行为。
+首次启动只枚举输入，按返回键退出。用无 parent 的 DP 物理输入替换 HW9。调谐会改变前台和输入会话，可能短暂黑屏或无声。以下三条**逐轮运行**，先测 off 基线，再用 full 测完整画布，最后用 small 做负载对照，每轮确认 A 持续运动，完成采样、等待退出，再启动下一轮。不要传 `b`。默认 `overlay=off` 保留原有调谐行为。
 
 ~~~bat
 %PROBE% --es a HW9 --es layout full --es overlay off --ei seconds 120
-%PROBE% --es a HW9 --es layout full --es overlay small --ei seconds 120
 %PROBE% --es a HW9 --es layout full --es overlay full --ei seconds 120
+%PROBE% --es a HW9 --es layout full --es overlay small --ei seconds 120
 ~~~
 
-每轮稳定后执行以下命令，把 `G` 依次设为 `F1`、`F2`、`small`、`full`。结束后恢复原厂 A 全屏再采一次 `restore`。采样和光学测量错开，避免 ADB 查询干扰。
+每轮稳定后执行以下命令，把 `G` 依次设为 `F2`、`full`、`small`。结束后恢复原厂 A 全屏再采一次 `restore`。采样和光学测量错开，避免 ADB 查询干扰。
 
 ~~~bat
-set "G=F1"
+set "G=F2"
 python -B %D%\probe.py snap --serial %TV% "%OUT%\%G%-display.json"
 python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\%G%.json"
 python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\%G%.json"
@@ -74,11 +97,19 @@ python -B %D%\merak_delta.py diff "%OUT%\F2.json" "%OUT%\full.json"
 adb -P 5037 -s %TV% logcat -d -s MonitorDual:I
 ~~~
 
-- **像素。** `small` 在左上申请 512×128，`full` 申请 3840×2160。按 F2 前后差异识别新增层。核对实际缓冲、`sourceCrop`、`displayFrame`、变换和合成输出。全屏通过需见 3840×2160 缓冲、完整等大裁剪与送显、无缩放、`DEVICE`，再微距检查四角 1 像素边界和横竖黑白梳齿。只有 4K 标记或 1080p `CLIENT` 放大均不算通过。透明区应透出 A，色块依次为灰阶 1、8、16 和红、蓝、白。梳齿的黑线刻意不透明，此图不验证 B 的抠黑。
+- **像素。** `small` 在左上申请 512×128，`full` 申请 3840×2160。按 F2 前后差异识别新增层。核对实际缓冲、`sourceCrop`、`displayFrame`、变换和合成输出。全屏通过需见 3840×2160 缓冲、完整等大裁剪与送显、无缩放、`DEVICE`，再微距检查四角 1 像素边界和中心横竖黑白梳齿。只有 4K 标记或 1080p `CLIENT` 放大均不算通过。透明区应透出 A，色块依次为灰阶 1、8、16 和红、蓝、白。梳齿的黑线刻意不透明，此图不验证 B 的抠黑。
 - **刷新。** 分开记支持模式、当前模式、合成刷新率和退出日志。日志按时间区分各轮，`submit_fps` 按成功提交间隔计算，另列回调间隔和绘制至提交耗时的中位数/P95（毫秒）。固定曝光高速拍摄（如 480 fps），同框记录帧号、逐帧黑白翻转块和 A 的可辨连续运动。按实际录制时间数不同帧，核对重帧与跳号，分别报告 60 / 120 / 160 Hz 档或未知。翻转会因偶数跳帧漏计。提交慢或仅测到某一档，无法证明硬件上限。
 - **A 的代价。** F0→F1 看原厂 OSD，F0→F2 看应用接管，F2→small/full 看新增层。逐组核对视频窗口数、`rwdiff`、同步、跳帧、重训和[光学延迟中位数/P95](latency.md)。再分别按相同设置复测 VRR、HDR 和目标组合，检查画质与恢复。F2 已退化时先查接管路径。`rwdiff=0` 单独不能证明低延迟。
 
-按[选路判据](README.md)决定是否继续。视频面源色键实测通过且 A 无损就验证直连。无可用色键、透明层达标且 A 无损，优先 B 端 DXGI 脏块直推。如果所有叠加都拖慢 A，或已确认图形层只能 1080p60 且不接受降格，停止追查 F6。
+### B 全屏验收与止损
+
+`overlay=full` 测的是屏内自绘层。确认四角和中心同时翻转，白块横向、青块纵向均抵达两端，移走后旧位置完全透出 A。若只有 `small` 通过，记录两组提交耗时、缩放与 A 延迟差异，**全屏仍未通过**。
+
+1. **真实 B 内容。** 有合成路径后，在 B 的 3840×2160 桌面全屏打开[测试卡](../../tools/dual_input/pattern.html)选 B。检查四角、九处十字、移动块、近黑色和帧号。B 随机暂停时 A 应继续运动。纯黑露出 A，非黑原色保留。再用分散于全屏的文字、线框和大面积同时变化的画面复测，不能只跑稀疏样本。
+2. **DXGI 候选。** B 始终取完整桌面，首帧和失步恢复时同步全图。增量传输须覆盖任意坐标的移动、写入及变回纯黑的清除，按同一帧提交完整合成结果。核对源端新帧、传输积压、屏端提交、光学更新和端到端延迟。虚拟显示模式、提交 FPS 都不能单独证明 160 Hz。每色 5 位的 ARGB1555 无法保留全部 8 位原色。
+3. **常规层未达标。** 排除 F2 接管与提交瓶颈，再核实 C1。C2 需有本机全屏图层的可用接口、资源归属、格式、尺寸、透明混合以及与 A 共存的证据。`GOP0～4` 是候选能力字段，不能据此推算空闲平面。系统 UID、静态准星或面板 160 Hz 也不能证明图层可独立更新 160 次。这里只做只读核查，不写驱动。
+
+按[选路判据](README.md)优先验证合格的双视频面直连，其次验证 DXGI 与全屏层组合。若各路径均不能满足双路 4K160、精确抠黑及 A 无退化，停止投入 F6。缺少证据的项目保留为未知。
 
 <a id="f6"></a>
 
@@ -133,6 +164,6 @@ adb -P 5037 -s %TV% logcat -d -s MonitorDual:I > "%OUT%\split.txt"
 
 ## 5. 证实并发后再提高 B 的速率
 
-保持 A 为 4K160，将 B 逐档升到 4K60、120、144、160。每档对照单路和并发，记录实际链路、丢帧、最长冻结、色度和同步变化。小区域成功后检查整幅四角、中心和单像素细线。
+保持 A 为 4K160，将 B 逐档升到 4K60、120、144、160。每档对照单路和并发，记录实际链路、丢帧、最长冻结、色度和同步变化。每档都检查整幅四角、中心和单像素细线。
 
 纯黑应透出 A，非黑码值 1、8、9、16 和红、蓝、白均应保留。核验 A 的[实际延迟](latency.md)、画质、HDR 和 VRR。最终配置连续复测 300 秒，分别记录 A、B 的独立更新。缺少内容或测量证据的指标留作未知。

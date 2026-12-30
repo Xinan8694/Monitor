@@ -1,5 +1,6 @@
 """Snapshot selected display diagnostics through an already authorized adb transport."""
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -160,9 +161,10 @@ def display_modes(raw):
 
 def layer_summary(name, body):
     # Never emit debug names, package names, handles, pointers or arbitrary vendor values.
-    label = next((s for s in ("local.monitor.dual", "TvView", "SurfaceView", "Crosshair",
+    label = next((s for s in ("Crosshair", "AimPoint", "GameAssist", "FpsCounter", "FpsOverlay",
+                               "local.monitor.dual", "TvView", "SurfaceView",
                                "TVPlayer", "Sideband", "Dim Layer", "StatusBar", "NavigationBar")
-                  if s.lower() in name.lower()), "other")
+                  if s.lower() in name.lower().replace("_", "")), "other")
     layer = {"name": label}
     hwc = re.search(r"\b(?:hwc(?:CompositionType)?|composition(?:Type| type)?|type)\s*[:=]\s*"
                     r"(DEVICE|CLIENT|SOLID_COLOR|SIDEBAND|CURSOR)\b", body, re.I)
@@ -264,6 +266,22 @@ def sf_layers(raw):
     if layers:
         result["layers"] = [{**geometry.get(name, {}), **layer} for name, layer in layers]
     return result
+
+
+def osd_diff(before, enabled, restored):
+    """Compare off/on/off summaries, preserving counts of indistinguishable layers."""
+    counts = []
+    for report in (before, enabled, restored):
+        layers = report["info"].get("sf", {}).get("layers")
+        if not layers or "sf" in report.get("errors", {}):
+            return {"unknown": "missing SurfaceFlinger layers in off/on/off comparison"}
+        counts.append(Counter(json.dumps(layer, sort_keys=True) for layer in layers))
+    first, on, last = counts
+    # Only highlight changes present against both controls. A changed HWC decision
+    # can replace a summary even if the same physical plane remains in use.
+    return {"controls_match": first == last,
+            "more_when_on": [json.loads(s) for s in (on - (first | last)).elements()],
+            "fewer_when_on": [json.loads(s) for s in ((first & last) - on).elements()]}
 
 
 def node_value(path, raw):
@@ -407,8 +425,14 @@ def main():
     snap.add_argument("--count", type=int, choices=range(1, 11), default=3)
     snap.add_argument("output", type=Path)
     sub.add_parser("compare").add_argument("files", nargs="+", type=Path)
+    osd = sub.add_parser("osd-diff", help="compare three local probe reports in off/on/off order")
+    osd.add_argument("files", nargs=3, type=Path)
     a = p.parse_args()
     try:
+        if a.action == "osd-diff":
+            reports = [json.loads(f.read_text(encoding="utf-8")) for f in a.files]
+            print(json.dumps(osd_diff(*reports), indent=2))
+            return
         if a.action == "compare":
             for f in a.files:
                 summary(json.loads(f.read_text(encoding="utf-8")))

@@ -12,7 +12,7 @@ canvas:fullscreen{display:block;image-rendering:pixelated;cursor:none}#msg{color
 </style>
 <main>
 <h1>双路输入测试卡</h1>
-<p>分别在两台电脑上选择角色。先将桌面设为 3840 × 2160，关闭浏览器缩放和动态刷新。全屏尺寸不匹配时，测试自动退出。</p>
+<p>双机融合验收在 B 上选黑底前景，A 保持原厂 DP 全屏。B 的四角同步翻转，白块和青块横纵扫到屏幕边缘。全屏尺寸须为 3840 × 2160。</p>
 <button onclick="start('A')">A　青色主画面</button><button onclick="start('B')">B　黑底橙色前景</button>
 <p>空格暂停或继续，Esc 退出。帧号按浏览器绘制回调递增。拍摄两条色码，可独立检查两路画面更新。</p>
 <p>测响应时，按住鼠标左键或 Enter，色码下方的方块会变白，松开后变暗。A 在左侧，B 在右侧。</p><p id="msg"></p>
@@ -50,7 +50,18 @@ function base(){
   label(left,805,role+'   /   3840 × 2160',54);
   mouseHeld=enterHeld=false;
 }
+function sweep(value){
+  // Keep the optical code, near-black swatches and alignment crosses intact.
+  const step=Math.abs(value%480-240);
+  rect(0,720,3840,32,bg);
+  rect(600,0,32,2160,bg);
+  rect(Math.floor(3808*step/240),720,32,32,'#ffffff');
+  rect(600,Math.floor(2128*step/240),32,32,'#00ffff');
+  for(const x of [0,3808]) for(const y of [0,2128])
+    rect(x,y,32,32,value&1?'#ffffff':bg);
+}
 function code(value){
+  if(role==='B')sweep(value);
   // 14-bit counter, even parity and role. Each bit is a complementary pair.
   let word=(value<<1)|(role==='B'?1:0), parity=0;
   for(let i=0;i<15;i++)parity^=(word>>i)&1;

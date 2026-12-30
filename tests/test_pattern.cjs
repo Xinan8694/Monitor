@@ -9,10 +9,11 @@ const vm = require("node:vm");
 
 const tools = path.join(__dirname, "..", "tools", "dual_input");
 const pixels = Buffer.alloc(3072);
-let patch;
+let patch, sweep;
 const canvas = {
   fillText() {},
   fillRect(x, y, w, h) {
+    if (sweep) sweep.push([x,y,w,h,this.fillStyle]);
     if (y === 1220) patch = [x, w, h, this.fillStyle];
     if (y !== 1016) return;
     assert.equal(h, 128);
@@ -48,6 +49,19 @@ for (const [x,color] of [[128,"#253742"],[2176,"#000"]]){
   send("blur");
   assert.equal(patch[3],color);
 }
+// Exercise both edges, concurrent corner updates and clearing of the old positions.
+for (const [value,x,y] of [[0,3808,2128],[120,1904,1064],[240,0,0],[241,15,8]]){
+  sweep = [];
+  vm.runInContext(`role="B"; bg="#000"; ink="#ffc358"; code(${value});`,env);
+  assert.deepEqual(sweep.slice(0,4),[
+    [0,720,3840,32,"#000"], [600,0,32,2160,"#000"],
+    [x,720,32,32,"#ffffff"], [600,y,32,32,"#00ffff"]
+  ]);
+  for (const cx of [0,3808]) for (const cy of [0,2128])
+    assert.ok(sweep.some(([a,b,w,h,c])=>a===cx && b===cy && w===32 && h===32 &&
+      c===(value&1?"#ffffff":"#000")));
+}
+sweep = undefined;
 const paint = new vm.Script(`
   role="A"; ink="#4ce4f8"; left=128; code((16340+Math.floor(t/3))%16384);
   role="B"; ink="#ffc358"; left=2176; code(Math.floor(Math.min(t,479)/4));
