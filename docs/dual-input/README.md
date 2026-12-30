@@ -6,11 +6,15 @@ MiTV-MFFU1 的硬件视频源色键、全屏透明层上限、原厂准星通道
 
 ## 实机验证第一步
 
-在 B 或独立调试机上按[实机手册](field-guide.md)完成以下对照，再决定是否投入 F6。
+在 B 或独立调试机按[实机手册](field-guide.md)使用本地 `android/build.py` 或对应提交的 CI 产物，确认 DP 输入编号后运行。预演用 `--dry-run`，无需连接设备。
 
-1. 留下 F0 原厂 A 全屏基线。索引 TV 包、系统框架和厂商原生库，同时查视频面源色键、准星与帧率计、4K UI / 高刷白名单、硬件图层和后台采集入口。
-2. 在原厂 A 上做准星关→开（F1）→关，对比图层和视频窗口。另测 F2 探针 A 全屏（`overlay=off`）→`full`，用 `small` 分辨面积带来的影响。每组复测 A 的[响应](latency.md)。
-3. 用全屏梳齿、四角与中心标记、横纵移动块和高速录像核对覆盖范围、1:1 像素与独立更新。缺字段、索引未命中和单次低帧率都记为未知。
+~~~sh
+python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out dual-local/run01
+~~~
+
+1. 保留 F0 原厂 A 基线。Windows B 可选用 `host_timing.py` 记录 EDID 与时序。索引系统包、框架 VDEX 和显示模块，再做准星关→开→关。
+2. F0+overlay 不接管 A，对照全屏 Canvas 与 `renderer=gles`。再测 F2 接管 A 的 off、full、small，最后恢复原厂。先不请求帧率，再用 `--rate 160` 复测，以高速录像及[响应测量](latency.md)核实。
+3. A 开 VRR 时检查 `frame_sync_status` 保持锁定，面板刷新率随 A 波动，不能被 SF 拉成固定 FreeRun。A 开 HDR10 和 Mini-LED 分区控光时用 `format=rgba10` 对照，确认色域、亮度无回落且控光正常。缺证据记为未知。
 
 ## 根据实测选路
 

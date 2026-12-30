@@ -13,9 +13,9 @@ import subprocess
 import time
 
 if __package__:
-    from .probe import Adb
+    from .probe import Adb, node_names
 else:
-    from probe import Adb
+    from probe import Adb, node_names
 
 SCHEMA = "merak-delta/1"
 BASE = "/sys/devices/platform/"
@@ -32,18 +32,21 @@ SRC = {"src_data_sync_port_num", "active_port", "ipdma_count", "hdmi_count",
 DYNAMIC = {"debug_info", "frame_sync_status", "output_frame_rate", "active_port"}
 # 只读主机看到的物理树、速率、设备类与端口角色，不读取序列号、字符串描述符和输入事件。
 USB = r'''
-for d in /sys/bus/usb/devices/*; do
+for d in /sys/bus/usb/devices/*
+do
     [ -f "$d/idVendor" ] || continue
     printf 'dev %s' "${d##*/}"
-    for n in idVendor idProduct speed bDeviceClass; do
-        v=$(cat "$d/$n" 2>/dev/null) || v=?
+    for n in idVendor idProduct speed bDeviceClass
+    do
+        v=$(cat "$d/$n") || v=?
         printf ' %s' "$v"
     done
     printf '\n'
 done
-for n in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role /sys/class/usb_role/*/role; do
+for n in /sys/class/typec/port*/data_role /sys/class/typec/port*/power_role /sys/class/usb_role/*/role
+do
     [ -f "$n" ] || continue
-    v=$(cat "$n" 2>/dev/null) || v=?
+    v=$(cat "$n") || v=?
     printf 'role %s %s\n' "$n" "$v"
 done
 printf 'end\n'
@@ -115,7 +118,7 @@ def shell_reader(serial, adb):
 def snapshot(read, samples, interval, *, include_usb=False):
     start = time.monotonic()
     out = dict(schema=SCHEMA, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-               groups={}, static={}, samples=[], errors={})
+               groups={}, all_nodes={}, static={}, samples=[], errors={})
     def get(k, cmd, partial=False):
         try:
             return read(cmd, partial)
@@ -139,8 +142,8 @@ def snapshot(read, samples, interval, *, include_usb=False):
     found = get("discover",DISCOVER,True)
     dynamic = []
     for d in sorted({v.strip() for v in found.splitlines() if DIR.fullmatch(v.strip())}):
-        names = set(get(d,"ls -1 " + d).split())
-        selection = choose(names)
+        out["all_nodes"][d] = node_names(get(d, "ls -1 " + d))
+        selection = choose(set(out["all_nodes"][d]))
         if not selection:
             continue
         out["groups"][d] = selection

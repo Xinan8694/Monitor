@@ -2,104 +2,65 @@
 
 [当前进度](README.md) · [编号对照](hardware.md) · [读数陷阱](deep-dive.md)
 
-## 1. 留下原厂基线 F0
+## 1. 一键完成首轮
 
-**所有命令都在副机 B 或独立调试机的 Windows CMD 里运行。** 主机 A 只接 DP，播放已有的可暂停、持续运动的非受保护内容。B 接 HDMI 1，显示另一组独立动画。A 保持原厂 4K160，B 可先用 1080p60。先固定刷新、SDR，VRR 和 HDR 各自另留同设置基线。记录显示器 OSD 和系统自带显示设置中能看到的时序、位深及色度。
+在 B 或独立调试机上使用 Python 3.8+、已授权的 ADB（5037）和仓库根目录。A 只接 DP，播放可暂停的连续运动画面。B 接 HDMI 1，显示独立动画。先确认两路单独有画面，再保持双线连接。首轮用 A 原厂 4K160、固定刷新、SDR，B 可从 1080p60 开始。记录 OSD 时序、位深和色度。
 
-在仓库根目录用 Python 3.8+ 和已授权的 ADB。替换示例地址，诊断使用 5037 端口。先单独确认两路有画面，再保持双线连接，回到原厂 A 全屏。每次复测换新的输出目录。
+使用 JDK 17、Android SDK 34 和 build-tools 34.0.0 运行 `python -B tools/dual_input/android/build.py`，或取同一提交的 CI 产物 `MonitorDual-test`。手动安装该版本的 `tools/dual_input/android/out/MonitorDual.apk`。不带参数启动 `local.monitor.dual/.Probe` 枚举输入，记下无 parent 的 DP 编号，返回原厂 A。下例用 Windows CMD，Linux 可直接运行 Python 命令并替换地址和 HW9。
 
 ~~~bat
 set "TV=192.0.2.1:5555"
 set "D=tools\dual_input"
 set "OUT=dual-local\run01"
-mkdir "%OUT%"
-adb -P 5037 connect %TV%
-adb -P 5037 -s %TV% get-state
-python -B %D%\probe.py snap --serial %TV% "%OUT%\A.json"
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F0.json"
-~~~
-
-检查输入绑定、采集服务、视频面和同步字段。差分快照默认跳过 USB。无法读取的项记为未知。HDMI_INFO 不能代替 DP 的状态。只查工具允许的节点，旧平台有读取即改变背光的属性。原始报告留在已忽略的 dual-local，分享前脱敏。
-
-## 2. 扫查固件，再测透明层
-
-保持 F0，先跑一次完整索引，结束后再测帧率。无需在每轮重复拉取。
-
-~~~bat
-python -B %D%\index_device.py --serial %TV% "%OUT%\firmware.json"
-~~~
-
-索引范围包括系统 TV APK、`mitvmiddlewareimpl.jar`、`framework.jar`、`services.jar` 和匹配的 TV 框架，以及 `/vendor/lib64/hw`、`/vendor/lib64`、`/system_ext/lib64` 中匹配的前 30 个显示/TV 库。每个普通文件最多 128 MiB，临时拉取后删除。只留本地摘要。查看 `warning` 和 `error`，预优化无普通 DEX、库数量超限或文件不可读时，不能据此排除接口。
-
-| 线索 | 必须核对 |
-|---|---|
-| `TransColor`、`ColorKey`、`ChromaKey` | 是否作用于外部 B 视频面，区分 GOP 透明度、G2D 内存操作与视频源色键 |
-| `set4KUI`、`UhdActivity`、`uhd_list`、`4kSurface`、`HighWayPath`、GOP/HWC | 查调用者、包名限制和生效前后缓冲、合成及实际更新率 |
-| `CrossHair`、`AimPoint`、`GameAssist`、`FpsCounter` | 查准星和帧率计所属组件、图层创建与更新方式 |
-| `drvGOP`、`GOP_GWIN`、`UtopiaIoctl`、`drmModeGetPlane` | 核对本机实现、资源归属和全屏能力，排除仅支持光标或固定图案的接口 |
-| `ICapture`、`getCapturePointInfo`、`CAPTURE_TV_INPUT` | 区分物理源选择、启动副路、取帧和释放，排除只能抓当前屏幕的入口 |
-
-区分 DEX 定义、仅引用和字面量。ELF 只报名称线索，不能证明可调用或可持续工作。不要上传系统包。
-
-### C1 原厂 A 全屏准星关→开→关
-
-保持 F0 的输入与显示设置。只开启准星，等设置菜单消失后记录 F1。随后关闭准星，等菜单消失后记录 F1-off。两轮都在安装或调谐探针之前完成。
-
-~~~bat
-python -B %D%\probe.py snap --serial %TV% "%OUT%\F1-display.json"
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F1.json"
-~~~
-
-~~~bat
-python -B %D%\probe.py snap --serial %TV% "%OUT%\F1-off-display.json"
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F1-off.json"
-python -B %D%\probe.py osd-diff "%OUT%\A.json" "%OUT%\F1-display.json" "%OUT%\F1-off-display.json"
-python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F1.json"
-python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F1-off.json"
-~~~
-
-`osd-diff` 只读本地快照，按脱敏图层摘要计数。`more_when_on` 和 `fewer_when_on` 表示相对两次关闭状态都增多或减少的摘要。同一层改变合成方式也会产生一增一减。`controls_match=false` 时先排除菜单、通知和输入变化再重测。缺数据为 `unknown`，空差分也可能是原层内容变化，不能据此认定绕过了 SurfaceFlinger。
-
-对照 `debug_info`、同步和 A 的光学延迟。若有帧率计，单独重复三轮并换文件名。图标能显示只证明该图案可见。只有可提交任意全屏内容并通过下文动态测试，才考虑复用。
-
-### F2 与全屏透明层
-
-后面三轮用同一版探针。**仓库中的旧版 `tools/dual_input/MonitorDual.apk` 不含新增模式。** 用 JDK 17、Android SDK 34 和 build-tools 34.0.0 在仓库根目录构建，或取对应提交的 `dual-input.yml` 产物 `MonitorDual-test`，按实际位置替换安装路径。不同测试签名无法直接覆盖安装。
-
-~~~bat
-python -B %D%\android\build.py
-adb -P 5037 -s %TV% install %D%\android\out\MonitorDual.apk
 set "PROBE=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.Probe"
-%PROBE%
+python -B tools/dual_input/run_session.py --dry-run
+python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out dual-local/run01
 ~~~
 
-首次启动只枚举输入，按返回键退出。用无 parent 的 DP 物理输入替换 HW9。调谐会改变前台和输入会话，可能短暂黑屏或无声。以下三条**逐轮运行**，先测 off 基线，再用 full 测完整画布，最后用 small 做负载对照，每轮确认 A 持续运动，完成采样、等待退出，再启动下一轮。不要传 `b`。默认 `overlay=off` 保留原有调谐行为。
+每次复测换新目录。默认每次启动 45 秒，可用 `--seconds 120` 留足采样时间。脚本不安装、不自动连接、不改设置。按提示回车，探针轮次会启动前台 Activity，3 秒后自动采样。若 A 黑屏、无声或冻结，按返回退出并恢复原厂输入，记录异常。采样和光学测量错开。
+
+| 阶段 | 操作和读数 |
+|---|---|
+| F0 | 原厂 A 全屏，准星关，等菜单消失。Windows B 上可选运行 `host_timing.py`，保存 EDID 缓存、桌面尺寸和活动信号时序。独立调试机跳过 |
+| index | 保持 F0，先完成固件索引。相同固件复测可加 `--skip-index` |
+| F1 → F1-off | 手动开准星再关，每次等菜单消失。脚本生成 `osd-diff.json` 和两次 Merak 差分 |
+| F0+overlay | 保持原厂 A，依次启动 full Canvas 和 GLES，不传 a，不创建 TvView。确认底层 A 仍在运动 |
+| F2 | 探针用 TvView 接管 A，依次运行 off、full、small。逐轮等自动退出并确认 A 恢复 |
+| restore | 手动恢复原厂 A 全屏和准星关，再回车。核对 `compare.txt`、各轮对 F0 的差分及 full、small 对 F2-off 的差分 |
+
+每轮保存 `阶段-display.json`、`阶段.json` 和按 UTC 时间、阶段区分的 MonitorDual 日志。日志只留本轮可识别的探针消息。报告保留在本地，分享前复核脱敏。仅列出新发现的 `mtk_dbg` 文件名，内容读取仍限原白名单。DP 状态不能由 HDMI_INFO 推断，缺失、拒绝读取和未识别都记为未知。
+
+## 2. 判读与单项复测
+
+### 固件和准星
+
+`firmware.json` 包括固定目标、最多 15 个匹配的额外系统包、框架、预优化 VDEX、最多 45 个显示相关原生模块及配置路径清单。只临时拉取不超过 128 MiB 的普通二进制文件。区分 DEX 定义、引用和字面量，ELF 名称仅作线索。查看 warning 和 error，未命中不能排除接口。
+
+- 查 `TransColor`、`ColorKey` 是否作用于外部 B 视频面，排除 GOP 透明度和 G2D 内存操作。结合 `IMiTVProvider`、`xiaomi.hardware.mitv`、4K UI 白名单与 GOP/HWC 线索追踪厂商路径。
+- `osd-diff` 比较关→开→关的脱敏图层计数。合成方式变化也会造成一增一减。`controls_match=false` 先排除菜单、通知和输入变化。对照 `windows`、`sf.hwc_summary`、每层 z 和 frame_rate、`debug_info` 与视频窗口。空差分不能证明绕过 SF。
+
+### 透明层与刷新率
+
+以下命令按需逐条运行，等上一轮退出。首轮基线默认 `renderer=canvas`、`rate=0`、`format=rgba8`。整轮复测可给脚本加 `--rate 160`。仅叠加层发出帧率请求，系统可能不采纳。先单独换渲染器，再加速率请求，最后单独换格式。
 
 ~~~bat
-%PROBE% --es a HW9 --es layout full --es overlay off --ei seconds 120
-%PROBE% --es a HW9 --es layout full --es overlay full --ei seconds 120
-%PROBE% --es a HW9 --es layout full --es overlay small --ei seconds 120
+%PROBE% --es overlay full --es renderer canvas
+%PROBE% --es overlay full --es renderer gles
+%PROBE% --es overlay full --es renderer gles --ef rate 160
+%PROBE% --es overlay full --es renderer gles --ef rate 160 --es format rgba10
+%PROBE% --es a HW9 --es layout full --es overlay small
 ~~~
 
-每轮稳定后执行以下命令，把 `G` 依次设为 `F2`、`full`、`small`。结束后恢复原厂 A 全屏再采一次 `restore`。采样和光学测量错开，避免 ADB 查询干扰。
+- **像素**　full 请求 3840×2160，small 固定 512×128 缓冲。若面板 4K、逻辑屏 1080p，small 布局应为 256×64。日志中的物理覆盖是估算值，核对实际 buffer、sourceCrop、displayFrame、变换、1:1 和 DEVICE，再微距检查四角及横纵 1px 梳齿。梳齿黑线刻意不透明。灰阶 1、8、16 和红、蓝、白须可辨。
+- **刷新**　比较当前及支持模式、root 逻辑尺寸、SF 合成率、每层请求、退出日志的 `submit_fps`、回调间隔与绘制提交耗时中位数/P95。GLES 用透明清屏和裁剪矩形，省去 Canvas 锁定与帧号文字。用固定曝光高速录像同框记录翻转块、移动块和 A。偶数跳帧可漏掉翻转，单靠提交率或面板档位无法证明 160 次独立更新。
+- **A 的代价**　F0 对 F1 看原厂准星，F0 对 F0+overlay 看透明 Activity，F0 对 F2-off 看接管，F2-off 对 full、small 看面积。逐组核对视频窗口、`rwdiff`、同步、重训、跳帧和[光学延迟中位数/P95](latency.md)。`rwdiff=0` 单独不能证明低延迟。
 
-~~~bat
-set "G=F2"
-python -B %D%\probe.py snap --serial %TV% "%OUT%\%G%-display.json"
-python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\%G%.json"
-python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\%G%.json"
-~~~
+### VRR 与 HDR 复测
 
-~~~bat
-python -B %D%\probe.py compare "%OUT%\A.json" "%OUT%\F1-display.json" "%OUT%\F2-display.json" "%OUT%\small-display.json" "%OUT%\full-display.json" "%OUT%\restore-display.json"
-python -B %D%\merak_delta.py diff "%OUT%\F2.json" "%OUT%\small.json"
-python -B %D%\merak_delta.py diff "%OUT%\F2.json" "%OUT%\full.json"
-adb -P 5037 -s %TV% logcat -d -s MonitorDual:I
-~~~
+每项先留同设置的 F0，再逐轮复测，最后核对目标组合与恢复。
 
-- **像素。** `small` 在左上申请 512×128，`full` 申请 3840×2160。按 F2 前后差异识别新增层。核对实际缓冲、`sourceCrop`、`displayFrame`、变换和合成输出。全屏通过需见 3840×2160 缓冲、完整等大裁剪与送显、无缩放、`DEVICE`，再微距检查四角 1 像素边界和中心横竖黑白梳齿。只有 4K 标记或 1080p `CLIENT` 放大均不算通过。透明区应透出 A，色块依次为灰阶 1、8、16 和红、蓝、白。梳齿的黑线刻意不透明，此图不验证 B 的抠黑。
-- **刷新。** 分开记支持模式、当前模式、合成刷新率和退出日志。日志按时间区分各轮，`submit_fps` 按成功提交间隔计算，另列回调间隔和绘制至提交耗时的中位数/P95（毫秒）。固定曝光高速拍摄（如 480 fps），同框记录帧号、逐帧黑白翻转块和 A 的可辨连续运动。按实际录制时间数不同帧，核对重帧与跳号，分别报告 60 / 120 / 160 Hz 档或未知。翻转会因偶数跳帧漏计。提交慢或仅测到某一档，无法证明硬件上限。
-- **A 的代价。** F0→F1 看原厂 OSD，F0→F2 看应用接管，F2→small/full 看新增层。逐组核对视频窗口数、`rwdiff`、同步、跳帧、重训和[光学延迟中位数/P95](latency.md)。再分别按相同设置复测 VRR、HDR 和目标组合，检查画质与恢复。F2 已退化时先查接管路径。`rwdiff=0` 单独不能证明低延迟。
+1. **A 开 VRR** 时让 A 帧率波动，核对 `frame_sync_status` 持续锁定，面板刷新率随 A 变化。若 SF 将其拉成固定 FreeRun，则未通过。
+2. **A 开 HDR10 和 Mini-LED 分区控光** 时使用相同亮暗场景，核对色域、亮度无回落，分区控光无异常。保持同一渲染器和速率，用 `format=rgba10` 对照 rgba8。10 位缓冲本身不能证明 HDR 保留。
 
 ### B 全屏验收与止损
 
@@ -128,7 +89,7 @@ python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\F6.json"
 
 ~~~bat
 python -B %D%\merak_delta.py snap --serial %TV% "%OUT%\return.json"
-python -B %D%\probe.py compare "%OUT%\A.json" "%OUT%\capturing.json"
+python -B %D%\probe.py compare "%OUT%\F0-display.json" "%OUT%\capturing.json"
 python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\F6.json"
 python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\return.json"
 ~~~
@@ -139,7 +100,7 @@ python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\return.json"
 
 ## 4. 可见窗口对照，按需运行
 
-沿用第 2 节安装的探针和 PROBE 变量。按本机枚举替换 HW9、HW5。下面三次启动要逐条执行，每轮结束再开下一轮。第三条为双窗初筛。
+沿用第 1 节安装的探针和 PROBE 变量。按本机枚举替换 HW9、HW5。下面三次启动要逐条执行，每轮结束再开下一轮。第三条为双窗初筛。
 
 ~~~bat
 %PROBE% --es a HW9
@@ -150,7 +111,7 @@ python -B %D%\merak_delta.py diff "%OUT%\F0.json" "%OUT%\return.json"
 A 连续就绪 5 秒后请求 B。若 25 秒内未达条件，测试结束。退到后台会释放两路。双窗时分别暂停两台电脑的画面，拍到另一幅继续运动。按时间区分历史日志。
 
 ~~~bat
-adb -P 5037 -s %TV% logcat -d -s MonitorDual:I > "%OUT%\split.txt"
+adb -P 5037 -s %TV% logcat -d -s MonitorDual:I
 ~~~
 
 | 对照 | 能回答的问题 |
@@ -160,7 +121,7 @@ adb -P 5037 -s %TV% logcat -d -s MonitorDual:I > "%OUT%\split.txt"
 | F2 → F4 将双窗命令的 split 换成 pip | 保持 A 全屏时，新增 B 窗口有何影响 |
 | split 与 full | 前者从开始就缩小 A，后者可能完全遮住 A。都不能证明无窗采集 |
 
-各轮可复用第 1 节的快照命令，按组改名。失败时换 HDMI 2、交换角色并检查单路能否恢复。仅需卸载本次安装的测试包时运行 `adb -P 5037 -s %TV% uninstall local.monitor.dual`。旧版诊断参数与旧 APK 校验值见[原手册](https://github.com/Xinan8694/Monitor/blob/403b867a6e419b4de4ce9513a1320051889e6990/docs/dual-input/field-guide.md#L31-L59)。
+各轮可复用第 3 节的快照命令，按组改名。失败时换 HDMI 2、交换角色并检查单路能否恢复。
 
 ## 5. 证实并发后再提高 B 的速率
 

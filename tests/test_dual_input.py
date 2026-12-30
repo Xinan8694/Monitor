@@ -1,11 +1,15 @@
 """Fixtures are synthetic unless they explicitly read the project's bundled helper."""
+import contextlib
+import io
 import json
+import subprocess
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +19,7 @@ import firmware
 import index_device
 import optical
 import probe
+import run_session
 
 TV = """com.mediatek.tvinput/.dp.DpInputService/HW9: info: TvInputInfo{}; state: 0
     com.mediatek.tvinput/.hdmi.HDMIInputService/HW5: info: TvInputInfo{}; state: 1
@@ -166,6 +171,8 @@ Display 2 (physical, "SECRET")
  3 | 0 | DEVICE | ROT_90 | 0 0 128 512 | 0 0 512 128 | 120
 """)
         solid, rotated = sf["layers"]
+        self.assertEqual((solid["z"], solid["frame_rate"]), (2, 60))
+        self.assertEqual((rotated["z"], rotated["frame_rate"]), (3, 120))
         self.assertEqual(solid["hwc"], "SOLID_COLOR")
         self.assertNotIn("scale", solid)
         self.assertEqual(rotated["scale"], [1, 1])
@@ -198,6 +205,103 @@ Display 2 (physical, "SECRET")
                                  ("local.monitor.dual", "DEVICE", [1, 1]))
                 self.assertEqual((scaled["hwc"], scaled["scale"]), ("CLIENT", [2, 2]))
                 self.assertNotRegex(json.dumps(sf), "SECRET|BLAST|428|429|4619827259835644672")
+
+    def test_mini_dump_enriches_only_the_matched_output(self):
+        raw = SF.split("Composition layers")[0] + """Display 7 (internal, active) HWC layers:
+ SurfaceView[local.monitor.dual/.Probe]#SECRET
+ -1 | 0 | DEVICE | NONE | 0 0 3840 2160 | 0 0 3840 2160 | 159.98 Hz
+ Other#SECRET
+ 9 | 0 | DEVICE | NONE | 0 0 1 1 | 0 0 1 1 | 60 Hz
+"""
+        full, other = probe.sf_layers(raw)["layers"]
+        self.assertEqual((full["z"], full["frame_rate"]), (-1, 159.98))
+        self.assertNotIn("frame_rate", other)
+        self.assertNotIn("frame_rate", probe.sf_layers(raw.replace("159.98 Hz", "SECRET"))["layers"][0])
+
+    def test_vendor_hwc_summary_is_structured_and_separate(self):
+        raw = """Hardware Composer:
+Display 985501234567 4K=true serial=SECRET
+ HWC Layer 0xdeadbeef com.private.app/SECRET handle=0x1234
+   GOP0 PlaneId=17 composition=DEVICE format=RGBA_1010102 blendMode=PREMULTIPLIED
+ Layer 1 client=SECRET token=xyz GOP[2] Plane 7 CLIENT RGBX_8888 blend=NONE fallback
+"""
+        sf = probe.sf_layers(raw)
+        self.assertNotIn("layers", sf)
+        display, first, second = sf["hwc_summary"]
+        self.assertEqual(display["4k"], "true")
+        self.assertEqual((first["gop"], first["plane"], first["composition"]), ([0], [17], "DEVICE"))
+        self.assertEqual((first["format"], first["blend"]), ("RGBA_1010102", "PREMULTIPLIED"))
+        self.assertEqual((second["plane"], second["blend"], second["fallback"]), ([7], "NONE", "present"))
+        self.assertNotRegex(json.dumps(sf), "SECRET|com.private|deadbeef|1234|xyz")
+        self.assertNotIn("hwc_summary", probe.sf_layers(SF))
+
+    def test_window_visibility_formats_and_labels(self):
+        raw = """Window #0 Window{SECRET u0 com.private.app/GameBar}:
+  mAttrs={(0,0) ty=APPLICATION_OVERLAY fmt=TRANSLUCENT}
+  mFrame=[-1,2][511,130] isVisible=true token=SECRET
+Window #1 Window{SECRET u0 user.account.name}:
+  mViewVisibility=0x0 mHasSurface=true type=1 format=RGBA_8888
+  Frames: parent=[0,0][10,10] frame=[0,0][3840,2160]
+Window #2 Window{a u0 Osd}:
+  mViewVisibility=0x0 mHasSurface=true isVisible=false
+Window #3 Window{b u0 SECRET}:
+  type=TYPE_SYSTEM_ALERT fmt=SECRET
+Window #4 Window{c u0 Reticle}:
+  isOnScreen=true type=TYPE_SYSTEM_OVERLAY fmt=SECRET
+"""
+        windows = probe.window_summary(raw)
+        bar, app, aim = windows
+        self.assertEqual(bar, {"name": "GameBar", "type": "TYPE_APPLICATION_OVERLAY", "visible": True,
+                               "frame": [-1, 2, 511, 130], "format": "TRANSLUCENT"})
+        self.assertEqual((app["name"], app["type"], app["frame"]), ("other", "TYPE_BASE_APPLICATION", [0, 0, 3840, 2160]))
+        self.assertEqual(aim["type"], "TYPE_SYSTEM_OVERLAY")
+        self.assertNotRegex(json.dumps(windows), "SECRET|private|account|token|Osd")
+        for label in ("GameBar", "Osd", "Reticle", "Monitor", "Overlay"):
+            self.assertEqual(probe.layer_summary("SurfaceView[private." + label + "]", "")["name"], label)
+
+    def test_bulk_props_windows_and_filename_only_discovery(self):
+        device = MonitorFixture()
+        shell = device.shell
+        other = "/sys/devices/platform/soc/xyz/mtk_dbg"
+        props = {"ro.product.unique": "MT9655-SECRET", "ro.product.model": "32U",
+                 "ro.vendor.display.serial": "1234", "debug.sf.token": "true",
+                 "ro.display.mac": "777", "persist.vendor.hwc.uuid": "42", "ro.display.ip": "1",
+                 "debug.sf.account": "123", "ro.vendor.support.4ksurfacescale": "SECRET",
+                 "debug.sf.trace": "com.private.app", "ro.product.not_display": "1",
+                 "sys.display.value": "10.0.0.2", "vendor.display-size": "3840x2160",
+                 "persist.vendor.vrr.enable": "true", "debug.sf.disable_hwc": "0",
+                 "ro.surface_flinger.max_graphics_width": "3840", "vendor.hwc.mode": "auto",
+                 "debug.refresh_rate": "159.99", "ro.feature.graphics_4kui": "1"}
+        data = {"getprop": "\n".join("[%s]: [%s]" % pair for pair in props.items()),
+                probe.DISCOVER: DBG + "\n" + other + "\n" + DBG + ";echo",
+                "ls -1 " + DBG: "DP_LINK\nVRR_mode\npanel_Backlight_off\n../unsafe\nbad;echo",
+                "ls -1 " + other: "new_DSC_flag",
+                "pm list packages -s": "package:com.private.tvinput",
+                "dumpsys window windows": "Window #0 Window{xyz com.private/Osd}:\n isVisible=true"}
+
+        def read(cmd, partial=False):
+            if cmd not in data:
+                return shell(cmd, partial)
+            device.commands.append(cmd)
+            return data[cmd]
+
+        device.shell = read
+        report = probe.snapshot(device, "F0", 1)
+        info = report["info"]
+        self.assertEqual(info["windows"], [{"name": "Osd", "visible": True}])
+        self.assertEqual(info["platform_tokens"], ["MT9655"])
+        self.assertEqual(info["ro.product.model"], "32U")
+        self.assertEqual(info["ro.vendor.support.4ksurfacescale"], "")
+        self.assertEqual(info["display_props"], {k: props[k] for k in (
+            "vendor.display-size", "persist.vendor.vrr.enable", "debug.sf.disable_hwc",
+            "ro.surface_flinger.max_graphics_width", "vendor.hwc.mode", "debug.refresh_rate",
+            "ro.feature.graphics_4kui")})
+        self.assertEqual([c for c in device.commands if c.startswith("getprop")], ["getprop"])
+        self.assertEqual(info["mtk_dbg_files"], {DBG: ["DP_LINK", "VRR_mode", "panel_Backlight_off"],
+                                                 other: ["new_DSC_flag"]})
+        self.assertNotRegex(json.dumps(report), "SECRET|com.private|unsafe")
+        self.assertEqual([c for c in device.commands if c.startswith("cat ") and "mtk_dbg" in c],
+                         ["cat " + DBG + "/hdmirx/HDMI_INFO"])
 
     def test_osd_diff_uses_both_controls_and_preserves_duplicates(self):
         def report(*layers):
@@ -369,11 +473,12 @@ Display 2 (physical, "SECRET")
         core = {"/vendor/lib64/hw/hwcomposer.mtk.so", "/vendor/lib64/libmtkDisplay.so",
                 "/vendor/lib64/libGoP.so", "/vendor/lib64/libutopia.so",
                 "/system_ext/lib64/libGFX.so", "/system_ext/lib64/libMediaTekTV.so"}
+        core.add("/system/lib64/libsurfaceflinger.so")
         remaining = index_device.LIB_LIMIT - len(core)
         self.assertEqual(pulled, core | {"/vendor/lib64/" + n for n in generic[:remaining]})
 
     def test_display_keywords_in_dex_and_elf(self):
-        names = ["set4KUI", "4k_ui", "UhdActivity", "uhd_list", "graphics_4k", "4kSurface",
+        names = ["IMiTVProvider", "xiaomi.hardware.mitv", "set4KUI", "4k_ui", "UhdActivity", "uhd_list", "graphics_4k", "4kSurface",
                  "setCrossHair", "aim_point", "GameAssist", "showFPS", "fps_counter",
                  "MDrv_GOP_GWIN", "drvGOP", "UtopiaIoctl", "drmModeGetPlane", "drmModeSetCursor",
                  "GOPHighRefresh", "HWC_4K", "HighWayPath", "TransColor", "ColorKey",
@@ -393,12 +498,181 @@ Display 2 (physical, "SECRET")
             lib.write_bytes(b"\x7fELF\0" + b"\0".join(s.encode() for s in strings))
             self.assertEqual(firmware.index(lib)["native_names_only"], sorted(names))
 
+    def test_vdex_bounds_overlap_versions_and_invalid_tables(self):
+        def dex(version=b"039", size=112):
+            buf = bytearray(112)
+            buf[:8] = b"dex\n" + version + b"\0"
+            struct.pack_into("<I", buf, 32, size)
+            return buf
+
+        broken = dex()
+        struct.pack_into("<II", broken, 56, 1, 999)
+        with tempfile.TemporaryDirectory() as folder:
+            f = Path(folder) / "boot.vdex"
+            bad = b"vdex021\0" + dex(b"041") + dex(size=60) + dex(size=2**32-1) + broken
+            f.write_bytes(bad + b"dex\n039\0")
+            report = firmware.index(f)
+            self.assertEqual(report["dex"], {})
+            self.assertIn("warning", report)
+            f.write_bytes(bad + dex(b"035", 224) + dex() + dex(b"040"))
+            with mock.patch.object(firmware, "dex_index", wraps=firmware.dex_index) as scan:
+                report = firmware.index(f)
+            self.assertEqual(list(report["dex"]), ["vdex_dex0", "vdex_dex1"])
+            self.assertEqual([len(call.args[0]) for call in scan.call_args_list], [112, 224, 112])
+            self.assertNotIn("warning", report)
+
+    @mock.patch("index_device.subprocess.run")
+    def test_package_discovery_sidecars_libraries_and_config_names(self, run):
+        device = MonitorFixture()
+        shell = device.shell
+        apk = "/product/app/Game/Game.apk"
+        base = "/product/app/Game/oat/"
+        pkg = "org.private.game"
+        listings = {
+            "pm list packages -s": "package:" + pkg + "\npackage:org.osd.test\npackage:other.app\n"
+                                   "package:bad.game;echo\npackage:com.mediatek.tvinput",
+            "pm path " + pkg: "package:" + apk + "\npackage:/data/app/unsafe.apk",
+            "ls -1 " + base + "arm64": "base.vdex\n../bad.vdex\nlink.vdex\nbig.vdex",
+            "ls -1 " + base + "arm": "Game.vdex\nbad;echo.vdex",
+            "ls -1 /system/framework/arm64": "boot-framework.vdex\nrandom.vdex",
+            "ls -1 /system/framework/oat/arm64": "services.vdex\nmtk.vdex\nother.vdex",
+            "ls -1 /vendor/bin/hw": "android.hardware.graphics.composer@2.4-service\ncamera\nbad;mtk",
+            "ls -1 /vendor/lib/hw": "hwcomposer.mtk.so", "ls -1 /vendor/lib": "libdisplay.so",
+            "ls -1 /vendor/etc": "panel.xml\naccount.conf\n../tv.xml\nhwc.conf;echo",
+            "ls -1 /system/etc": "4k.ini", "ls -1 /odm/etc": "uhd.cfg",
+            "ls -ldn " + base + "arm64/link.vdex": "lrwxrwxrwx 1 0 0 42 link",
+            "ls -ldn " + base + "arm64/big.vdex": "-r--r--r-- 1 0 0 %d big" % (firmware.LIMIT+1)}
+        commands = []
+
+        def read(cmd):
+            commands.append(cmd)
+            return listings[cmd] if cmd in listings else shell(cmd)
+
+        def pull(cmd, **kwargs):
+            local = Path(cmd[-1])
+            if cmd[-2] == apk:
+                with zipfile.ZipFile(local, "w") as archive:
+                    archive.writestr("resources.arsc", b"")
+            elif local.suffix == ".vdex":
+                local.write_bytes(b"vdex")
+            elif local.suffix in (".jar", ".apk"):
+                local.write_bytes((ROOT / "app/MtkDirectTool.jar").read_bytes())
+            else:
+                local.write_bytes(b"\x7fELF\0org.private.game.GameAssist")
+
+        device.shell, run.side_effect = read, pull
+        result = index_device.collect(device)
+        paths = [call.args[0][-2] for call in run.call_args_list]
+        self.assertCountEqual(paths, list(index_device.FIXED) + [apk, base + "arm64/base.vdex",
+            base + "arm/Game.vdex", "/system/framework/arm64/boot-framework.vdex",
+            "/system/framework/oat/arm64/services.vdex", "/system/framework/oat/arm64/mtk.vdex",
+            "/vendor/bin/hw/android.hardware.graphics.composer@2.4-service",
+            "/vendor/lib/hw/hwcomposer.mtk.so", "/vendor/lib/libdisplay.so"])
+        self.assertEqual(result["config_files"], ["/vendor/etc/panel.xml", "/system/etc/4k.ini", "/odm/etc/uhd.cfg"])
+        self.assertNotRegex(json.dumps(result), "org.private|org.osd|other.app|unsafe")
+        self.assertNotIn("ls -1 /system_ext/priv-app/TvServices/oat/arm64", commands)
+        self.assertEqual(commands.count("pm path com.mediatek.tvinput"), 1)
+        self.assertNotIn("pm path other.app", commands)
+        for cmd in commands:
+            self.assertIn(cmd.split()[0], ("pm", "ls"))
+            self.assertNotRegex(cmd, r"\.\.|/data|;|>|\$|settings put|service call|\bpush\b")
+        raw = "\n".join("package:org.monitor.app%d" % n for n in range(30))
+        self.assertEqual(len(index_device.system_packages(raw)), 15)
+
     def test_jar_is_not_a_dex(self):
         with tempfile.TemporaryDirectory() as folder:
             f = Path(folder)/"example.jar"
             with zipfile.ZipFile(f, "w") as z:
                 z.writestr("TV.class", b"\0queryConflict_native\0")
             self.assertIn("queryConflict_native", firmware.index(f)["jvm_names_only"]["TV.class"])
+
+
+class SessionTests(unittest.TestCase):
+    def test_dry_run_is_offline_and_does_not_disclose_transport(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "new"
+            plan = subprocess.check_output([sys.executable, "-B", str(ROOT / "tools/dual_input/run_session.py"),
+                "--dry-run", "--serial", "SECRET", "--a", "HW12", "--out", str(out),
+                "--seconds", "30", "--rate", "160"]).decode()
+            self.assertFalse(out.exists())
+        self.assertNotRegex(plan, r"SECRET|settings put|service call|\bpush\b|[;>]|force-stop|logcat -c")
+        self.assertIn("host_timing.py", plan)
+        self.assertLess(plan.index("index_device.py"), plan.index("F1-display"))
+        self.assertIn("probe.py osd-diff", plan)
+        self.assertIn("merak_delta.py diff", plan)
+        self.assertIn("restore-display.json", plan)
+        self.assertIn("probe.py compare", plan)
+        starts = [line for line in plan.splitlines() if "am start" in line]
+        self.assertEqual(len(starts), 5)
+        for line, renderer in zip(starts[:2], ["canvas", "gles"]):
+            self.assertNotIn("--es a ", line)
+            self.assertIn("--es overlay full --es renderer " + renderer, line)
+        for line, mode in zip(starts[2:], ["off", "full", "small"]):
+            self.assertIn("--es a HW12", line)
+            self.assertIn("--es overlay " + mode, line)
+        self.assertTrue(all("--ei seconds 30" in line for line in starts))
+        self.assertEqual(sum("--ef rate 160" in line for line in starts), 4)
+
+    @mock.patch("run_session.subprocess.run")
+    def test_defaults_and_invalid_selectors(self, run):
+        with contextlib.redirect_stdout(io.StringIO()) as plan, mock.patch("builtins.input") as prompt:
+            run_session.main(["--dry-run", "--skip-index"])
+            prompt.assert_not_called()
+        self.assertNotIn("index_device.py", plan.getvalue())
+        self.assertIn("--ei seconds 45", plan.getvalue())
+        self.assertNotIn("--ef rate", plan.getvalue())
+        for flag, value in (("--serial", "box;echo"), ("--a", "HW9>out"), ("--rate", "nan"), ("--seconds", "1")):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                run_session.main(["--dry-run", flag, value])
+        run.assert_not_called()
+
+    @mock.patch("builtins.input", return_value="y")
+    @mock.patch("run_session.time.sleep")
+    @mock.patch("run_session.subprocess.run")
+    def test_session_local_reports_and_filtered_stage_logs(self, run, sleep, prompt):
+        calls = []
+        old = b"100.001 123 456 I MonitorDual: +2ms duration_s=99\n"
+        current = (b"100.002 123 456 I MonitorDual: +3ms duration_s=45\n"
+                   b"100.003 123 456 I MonitorDual: +4ms A tune com.private/SECRET view=1x1\n"
+                   b"100.004 123 456 I MonitorDual: +5ms overlay=full posts=12 submit_fps=159.10 "
+                   b"callback_ms_median/p95=6.100/7.200 draw_post_ms_median/p95=1.000/1.300\n")
+
+        def fake(cmd, **kwargs):
+            self.assertFalse(kwargs.get("shell"))
+            if "logcat" in cmd:
+                calls.append(cmd)
+                return mock.Mock(stdout=old if len(calls) % 2 else old + current)
+            return mock.Mock(stdout=b"{}")
+
+        run.side_effect = fake
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, "platform", "win32"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            run_session.main(["--serial", "SECRET", "--a", "HW9", "--out", folder])
+            self.assertNotIn("SECRET", output.getvalue())
+            logs = list(Path(folder).glob("*.log"))
+            self.assertEqual(len(logs), 9)
+            for log in logs:
+                data = log.read_text()
+                self.assertNotRegex(data, "99|SECRET|private")
+                self.assertIn("submit_fps=159.10", data)
+            for name in ("host-timing.json", "compare.txt", "osd-diff.json", "F0-to-restore.json",
+                         "F2-off-to-F2-full.json", "F2-off-to-F2-small.json"):
+                self.assertTrue((Path(folder) / name).is_file())
+        self.assertTrue(all(c[-2:] == ["-s", "MonitorDual:I"] for c in calls))
+
+    def test_translucent_probe_manifest_and_renderer_contract(self):
+        folder = ROOT / "tools/dual_input/android"
+        manifest = ET.parse(folder / "AndroidManifest.xml")
+        self.assertFalse(manifest.findall("uses-permission"))
+        self.assertIn("Translucent", manifest.find("application").get("{http://schemas.android.com/apk/res/android}theme"))
+        src = (folder / "Probe.java").read_text(encoding="utf-8")
+        for part in ('option("renderer", "canvas")', 'option("format", "rgba8")',
+                     'getFloatExtra("rate", 0)', 'if (!overlayOnly) open(false)',
+                     "PixelFormat.RGBA_1010102", "FRAME_RATE_COMPATIBILITY_FIXED_SOURCE",
+                     "Build.VERSION.SDK_INT >= 30", "display.getSupportedModes()",
+                     "GLES20.glScissor", "GLES20.glClearColor(0, 0, 0, 0)", "EGL14.eglDestroySurface",
+                     "root.getWidth() / mode.getPhysicalWidth()", "root.getHeight() / mode.getPhysicalHeight()"):
+            self.assertIn(part, src)
 
 
 def page(raw):

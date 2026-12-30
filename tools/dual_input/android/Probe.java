@@ -6,18 +6,28 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
+import android.graphics.drawable.ColorDrawable;
 import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
 import android.media.tv.TvInputManager;
 import android.media.tv.TvView;
 import android.net.Uri;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Choreographer;
+import android.view.Display;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.FrameLayout;
@@ -33,7 +43,10 @@ public final class Probe extends Activity {
     private FrameLayout root;
     private TvView a, b;
     private Trial trial;
-    private String idA, idB, layout, overlay;
+    private String idA, idB, layout, overlay, renderer, format;
+    private boolean overlayOnly;
+    private float rate;
+    private Display.Mode mode;
     private Benchmark benchmark;
     private boolean done, hint;
     private long start;
@@ -58,46 +71,73 @@ public final class Probe extends Activity {
         return match;
     }
 
+    private String option(String key, String fallback) {
+        String value = getIntent().getStringExtra(key);
+        return value == null ? fallback : value;
+    }
+
+    private String inputLabel(String id) {
+        String key = id.substring(id.lastIndexOf('/') + 1);
+        return key.matches("HW[0-9]+") ? key : "other";
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         start = now();
+        String first = getIntent().getStringExtra("a");
+        String second = getIntent().getStringExtra("b");
+        layout = option("layout", "split");
+        overlay = option("overlay", "off");
+        renderer = option("renderer", "canvas");
+        format = option("format", "rgba8");
+        rate = getIntent().getFloatExtra("rate", 0);
+        hint = getIntent().getBooleanExtra("subHint", false);
+        overlayOnly = first == null && second == null && overlay.matches("small|full");
         root = new FrameLayout(this);
+        getWindow().setBackgroundDrawable(new ColorDrawable(overlayOnly ? Color.TRANSPARENT : Color.BLACK));
         setContentView(root);
         try {
-            TvInputManager mgr = getSystemService(TvInputManager.class);
-            StringBuilder choices = new StringBuilder("Monitor • passthrough inputs\n");
-            for (TvInputInfo input : mgr.getTvInputList()) {
-                if (!input.isPassthroughInput()) continue;
-                String line = input.getId() + " type=" + input.getType()
-                    + " parent=" + input.getParentId() + " state=" + mgr.getInputState(input.getId());
-                log(line);
-                choices.append(line).append('\n');
-            }
-            String first = getIntent().getStringExtra("a");
-            String second = getIntent().getStringExtra("b");
-            idA = resolve(mgr, first);
-            idB = resolve(mgr, second);
-            layout = getIntent().getStringExtra("layout");
-            if (layout == null) layout = "split";
-            overlay = getIntent().getStringExtra("overlay");
-            if (overlay == null) overlay = "off";
-            hint = getIntent().getBooleanExtra("subHint", false);
-            if (idA == null || (second != null && (idB == null || idA.equals(idB)))
-                    || !layout.matches("pip|split|full") || !overlay.matches("off|small|full")
-                    || (idB != null && !overlay.equals("off"))) {
-                TextView text = new TextView(this);
-                text.setText(choices.toString());
-                text.setTextSize(16);
-                root.addView(text);
-                log("inventory only: no valid selection");
+            if (!layout.matches("pip|split|full") || !overlay.matches("off|small|full")
+                    || !renderer.matches("canvas|gles") || !format.matches("rgba8|rgba10")
+                    || !Float.isFinite(rate) || rate < 0) {
+                end("invalid options");
                 return;
+            }
+            if (!overlayOnly) {
+                TvInputManager mgr = getSystemService(TvInputManager.class);
+                idA = resolve(mgr, first);
+                idB = resolve(mgr, second);
+                if (idA == null || (second != null && (idB == null || idA.equals(idB)))
+                        || (idB != null && !overlay.equals("off"))) {
+                    StringBuilder choices = new StringBuilder("Monitor • passthrough inputs\n");
+                    for (TvInputInfo input : mgr.getTvInputList()) {
+                        if (!input.isPassthroughInput()) continue;
+                        String line = inputLabel(input.getId()) + " type=" + input.getType()
+                                + " parent=" + (input.getParentId() != null)
+                                + " state=" + mgr.getInputState(input.getId());
+                        log(line);
+                        choices.append(line).append('\n');
+                    }
+                    TextView text = new TextView(this);
+                    text.setText(choices.toString());
+                    text.setTextSize(16);
+                    root.addView(text);
+                    log("inventory only: no valid selection");
+                    return;
+                }
             }
             int seconds = Math.max(15, Math.min(600, getIntent().getIntExtra("seconds", 45)));
             trial = new Trial(now(), idB != null, seconds);
             log("duration_s=" + seconds);
-            log("layout=" + layout + " subHint=" + hint);
+            log("layout=" + layout + " subHint=" + hint + " overlayOnly=" + overlayOnly
+                    + " renderer=" + renderer + " format=" + format + " rate=" + rate);
             handler.post(poll);
         } catch (RuntimeException e) { failure(e); }
+    }
+
+    private String describe(Display.Mode m) {
+        return m.getModeId() + " " + m.getPhysicalWidth() + "x" + m.getPhysicalHeight()
+                + "@" + m.getRefreshRate();
     }
 
     private final Runnable poll = new Runnable() {
@@ -106,7 +146,14 @@ public final class Probe extends Activity {
             try {
                 Trial.Action action = trial.tick(now());
                 if (action == Trial.Action.END) { end("timeout/complete"); return; }
-                if (a == null && root.getWidth() > 0 && root.getHeight() > 0) open(false);
+                if (mode == null && root.getWidth() > 0 && root.getHeight() > 0) {
+                    Display display = root.getDisplay();
+                    mode = display.getMode();
+                    log("mode=" + describe(mode) + " root=" + root.getWidth() + "x" + root.getHeight());
+                    for (Display.Mode m : display.getSupportedModes()) log("supported=" + describe(m));
+                    if (!overlayOnly) open(false);
+                    if (!overlay.equals("off")) benchmark = new Benchmark(overlay.equals("full"));
+                }
                 if (action == Trial.Action.OPEN_B) open(true);
                 if (!done) handler.postDelayed(this, 100);
             } catch (RuntimeException e) { failure(e); }
@@ -144,15 +191,17 @@ public final class Probe extends Activity {
         Uri uri = TvContract.buildChannelUriForPassthroughInput(id);
         // Optional compatibility hypothesis only. Keep the standard passthrough path.
         if (second && hint) uri = uri.buildUpon().appendQueryParameter("path", "sub").build();
-        log(which + "tune " + id + " view=" + w + "x" + h);
+        log(which + "tune " + inputLabel(id) + " view=" + w + "x" + h);
         view.tune(id, uri);
-        if (!second && !overlay.equals("off")) benchmark = new Benchmark(overlay.equals("full"));
     }
 
-    /** A single media-overlay surface in this Activity. Never request a display mode switch. */
+    /** A single media-overlay surface in this Activity. */
     private final class Benchmark implements SurfaceHolder.Callback, Choreographer.FrameCallback {
         private final Choreographer clock = Choreographer.getInstance();
         private final SurfaceHolder holder;
+        private final SurfaceView surface;
+        private final Gl gl = renderer.equals("gles") ? new Gl() : null;
+        private final int width, height;
         private final boolean full;
         private final Paint paint = new Paint();
         private final int[] colors = {Color.rgb(1, 1, 1), Color.rgb(8, 8, 8), Color.rgb(16, 16, 16),
@@ -162,28 +211,45 @@ public final class Probe extends Activity {
 
         Benchmark(boolean full) {
             this.full = full;
-            SurfaceView surface = new SurfaceView(Probe.this);
+            width = full ? 3840 : 512;
+            height = full ? 2160 : 128;
+            surface = new SurfaceView(Probe.this);
             surface.setZOrderMediaOverlay(true);
             holder = surface.getHolder();
-            holder.setFormat(PixelFormat.TRANSLUCENT);
-            holder.setFixedSize(full ? 3840 : 512, full ? 2160 : 128);
+            holder.setFormat(format.equals("rgba10") ? PixelFormat.RGBA_1010102 : PixelFormat.TRANSLUCENT);
+            holder.setFixedSize(width, height);
             holder.addCallback(this);
             paint.setTextSize(28);
             root.addView(surface, new FrameLayout.LayoutParams(
-                    full ? root.getWidth() : 512, full ? root.getHeight() : 128,
+                    full ? root.getWidth() : Math.max(1, Math.round(width * (float) root.getWidth() / mode.getPhysicalWidth())),
+                    full ? root.getHeight() : Math.max(1, Math.round(height * (float) root.getHeight() / mode.getPhysicalHeight())),
                     Gravity.TOP | Gravity.LEFT));
         }
 
         @Override public void surfaceCreated(SurfaceHolder h) {
-            if (!done) clock.postFrameCallback(this);
+            if (done) return;
+            try {
+                Surface target = h.getSurface();
+                if (rate > 0 && Build.VERSION.SDK_INT >= 30) {
+                    target.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                    log("requested_hz=" + rate);
+                }
+                if (gl != null) gl.start(target, format.equals("rgba10"));
+                clock.postFrameCallback(this);
+            } catch (RuntimeException e) { failure(e); }
         }
 
         @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int height) {
-            log("overlay=" + overlay + " surface=" + w + "x" + height + " format=" + format);
+            int lw = surface.getWidth(), lh = surface.getHeight();
+            int pw = Math.round(lw * (float) mode.getPhysicalWidth() / root.getWidth());
+            int ph = Math.round(lh * (float) mode.getPhysicalHeight() / root.getHeight());
+            log("overlay=" + overlay + " surface=" + w + "x" + height + " format=" + format
+                    + " logical=" + lw + "x" + lh + " physical_estimate=" + pw + "x" + ph);
         }
 
         @Override public void surfaceDestroyed(SurfaceHolder h) {
             clock.removeFrameCallback(this);
+            if (gl != null) gl.close();
         }
 
         @Override public void doFrame(long frameTimeNanos) {
@@ -192,11 +258,17 @@ public final class Probe extends Activity {
             if (lastCallback != 0) intervals.add(begin - lastCallback);
             lastCallback = begin;
             try {
-                Canvas c = holder.lockHardwareCanvas();
-                try {
-                    draw(c, costs.size() + 1);
-                } finally {
-                    holder.unlockCanvasAndPost(c);
+                if (gl == null) {
+                    Canvas c = holder.lockHardwareCanvas();
+                    try {
+                        draw(c, costs.size() + 1);
+                    } finally {
+                        holder.unlockCanvasAndPost(c);
+                    }
+                } else {
+                    gl.clear();
+                    draw(null, costs.size() + 1);
+                    gl.swap();
                 }
                 lastPost = System.nanoTime();
                 if (costs.isEmpty()) firstPost = lastPost;
@@ -206,13 +278,20 @@ public final class Probe extends Activity {
         }
 
         private void rect(Canvas c, int x, int y, int w, int h, int color) {
+            if (gl != null) {
+                GLES20.glScissor(x, height - y - h, w, h);
+                GLES20.glClearColor(Color.red(color) / 255f, Color.green(color) / 255f,
+                        Color.blue(color) / 255f, 1f);
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+                return;
+            }
             paint.setColor(color);
             c.drawRect(x, y, x+w, y+h, paint);
         }
 
         private void draw(Canvas c, int frame) {
-            c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
-            int w = c.getWidth(), h = c.getHeight();
+            if (c != null) c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+            int w = width, h = height;
             int flash = (frame & 1) == 0 ? Color.WHITE : Color.BLACK;
             if (full) {
                 // Visit both physical edges. CLEAR above must remove the preceding positions.
@@ -235,6 +314,7 @@ public final class Probe extends Activity {
             }
             for (int i = 0; i < colors.length; i++) rect(c, 148+i*40, 16, 24, 24, colors[i]);
             rect(c, 420, 16, 56, 56, flash);
+            if (c == null) return; // No text rasterization on the GLES path.
             rect(c, 148, 58, 148, 36, Color.BLACK);
             paint.setColor(Color.WHITE);
             c.drawText("#" + frame, 154, 86, paint);
@@ -250,12 +330,74 @@ public final class Probe extends Activity {
 
         void stop() {
             clock.removeFrameCallback(this);
+            if (gl != null) gl.close();
             holder.removeCallback(this);
             String fps = lastPost > firstPost ? String.format(Locale.ROOT, "%.2f",
                     (costs.size()-1) * 1e9 / (lastPost-firstPost)) : "unknown";
             log("overlay=" + overlay + " posts=" + costs.size() + " submit_fps=" + fps
                     + " callback_ms_median/p95=" + stats(intervals)
                     + " draw_post_ms_median/p95=" + stats(costs));
+        }
+    }
+
+    private static final class Gl {
+        private EGLDisplay display = EGL14.EGL_NO_DISPLAY;
+        private EGLContext context = EGL14.EGL_NO_CONTEXT;
+        private EGLSurface window = EGL14.EGL_NO_SURFACE;
+
+        private static void check(boolean ok) {
+            if (!ok) throw new IllegalStateException("EGL failure");
+        }
+
+        void start(Surface target, boolean tenBit) {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            int[] version = new int[2];
+            check(display != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(display, version, 0, version, 1));
+            int rgb = tenBit ? 10 : 8;
+            int[] attrs = {EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_RED_SIZE, rgb, EGL14.EGL_GREEN_SIZE, rgb, EGL14.EGL_BLUE_SIZE, rgb,
+                    EGL14.EGL_ALPHA_SIZE, tenBit ? 2 : 8, EGL14.EGL_BUFFER_SIZE, 32, EGL14.EGL_NONE};
+            int[] count = new int[1], bits = new int[1];
+            check(EGL14.eglChooseConfig(display, attrs, 0, null, 0, 0, count, 0) && count[0] > 0);
+            EGLConfig[] configs = new EGLConfig[count[0]];
+            check(EGL14.eglChooseConfig(display, attrs, 0, configs, 0, configs.length, count, 0));
+            // EGL channel sizes are minima. Skip larger float configs.
+            EGLConfig config = null;
+            for (int i = 0; i < count[0]; i++) {
+                if (EGL14.eglGetConfigAttrib(display, configs[i], EGL14.EGL_BUFFER_SIZE, bits, 0)
+                        && bits[0] == 32) {
+                    config = configs[i];
+                    break;
+                }
+            }
+            check(config != null);
+            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
+                    new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+            check(context != EGL14.EGL_NO_CONTEXT);
+            window = EGL14.eglCreateWindowSurface(display, config, target, new int[]{EGL14.EGL_NONE}, 0);
+            check(window != EGL14.EGL_NO_SURFACE);
+        }
+
+        void clear() {
+            check(EGL14.eglMakeCurrent(display, window, window, context));
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            GLES20.glClearColor(0, 0, 0, 0);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+        }
+
+        void swap() { check(EGL14.eglSwapBuffers(display, window)); }
+
+        void close() {
+            if (display == EGL14.EGL_NO_DISPLAY) return;
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+            if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, window);
+            if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
+            EGL14.eglTerminate(display);
+            display = EGL14.EGL_NO_DISPLAY;
+            context = EGL14.EGL_NO_CONTEXT;
+            window = EGL14.EGL_NO_SURFACE;
         }
     }
 

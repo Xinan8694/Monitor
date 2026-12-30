@@ -1,4 +1,4 @@
-"""Index display-related names in local APK/JAR/DEX and native modules. No execution."""
+"""Index display-related names in local APK/JAR/DEX/VDEX and native modules. No execution."""
 import argparse
 import hashlib
 import io
@@ -9,6 +9,7 @@ import struct
 import zipfile
 
 LIMIT = 128 << 20
+DEX_MAGIC = re.compile(rb"dex\n0(?:3[5-9]|40)\x00")
 MATCH = re.compile(
     # Graphics policy, high refresh paths and vendor allowlists.
     r"4k_?ui|UhdActivity|uhd_?list|graphics_?4k|4kSurface|HighWayPath|"
@@ -23,6 +24,7 @@ MATCH = re.compile(
     r"queryConflict|_pip_pop_|(?:start|stop)(?:Main|Sub)Video|[sS]ub(?:Input|Source|Path|Win)|WinAlpha|"
     r"TransparentColor|BlendMode|PixelAlpha|WindowAlpha|VideoPlane|FrameSync|"
     r"Cap.*Window|b4K2KPIP|PIP_Supported|STREAM_TYPE_INDEPENDENT|Dsc(?:Mux|Decoder|State)|HdmiRx|SrcCap|IPDMA|MGW_NUM|[sS]treamOpened|"
+    r"IMiTVProvider|xiaomi\.hardware\.mitv|"
     r"MtkTvInputSource|setNewTvMode|AbstractTvInputSession|HDMIInputService|DpInputService|"
     r"onTune|onSetSurface|TvStreamConfig|[gG]etConfigValue_native|MtkTvFApiDisplay|TVNative", re.I)
 
@@ -51,7 +53,7 @@ def dex_index(buf):
             raise ValueError("bad table range")
         return range(pos, pos+size*count, size)
 
-    if not re.fullmatch(rb"dex\n0(?:3[5-9]|40)\x00", buf[:8]) or u32(32) != len(buf):
+    if not DEX_MAGIC.fullmatch(buf[:8]) or u32(32) != len(buf):
         raise ValueError("unsupported or incomplete DEX")
     strings = []
     for i in table(56, 4):
@@ -107,6 +109,24 @@ def index(path):
     result = {"name": path.name, "sha256": hashlib.sha256(data).hexdigest()}
     if data.startswith(b"dex\n"):
         result["dex"] = {path.name: dex_index(data)}
+    elif data.startswith(b"vdex"):
+        dex = result["dex"] = {}
+        pos = 4
+        while True:
+            match = DEX_MAGIC.search(data, pos)
+            if not match or match.start() + 112 > len(data):
+                break
+            start, pos = match.span()
+            size, = struct.unpack_from("<I", data, start + 32)
+            if size < 112 or start + size > len(data):
+                continue
+            try:
+                dex["vdex_dex%d" % len(dex)] = dex_index(data[start:start + size])
+            except (ValueError, IndexError, struct.error):
+                continue
+            pos = start + size
+        if not dex:
+            result["warning"] = "no valid embedded ordinary DEX in VDEX"
     elif data.startswith(b"PK"):
         dex = {}
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -135,7 +155,7 @@ def index(path):
         result["native_names_only"] = sorted({s.decode("ascii") for s in
             re.findall(rb"[A-Za-z0-9_.$/-]{4,180}", data) if MATCH.search(s.decode("ascii"))})
     else:
-        raise ValueError("expected APK/JAR, standard DEX or ELF")
+        raise ValueError("expected APK/JAR, standard DEX, VDEX or ELF")
     return result
 
 

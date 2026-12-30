@@ -57,6 +57,32 @@ class SnapshotTests(unittest.TestCase):
         legacy["usb"] = delta.decode_usb("end")
         self.assertIn("usb", delta.compare(legacy, both)["changed"])
 
+    def test_all_nodes_includes_unmatched_groups_without_reading_unknown_files(self):
+        group = delta.BASE + "soc/display/mtk_dbg"
+        other = delta.BASE + "soc/new.dp/mtk_dbg"
+        commands = []
+        listed = {delta.DISCOVER: group + "\n" + other + "\n" + group + ";evil",
+                  "ls -1 " + group: "frame_sync_status\npanel_Backlight_on\nGOP_new\n../bad",
+                  "ls -1 " + other: "DP_input\nDSC_status\nVRR\ndebug_info\nbad;echo",
+                  "cat " + group + "/frame_sync_status": "lock flag = 1"}
+
+        def read(cmd, partial=False):
+            commands.append(cmd)
+            return listed[cmd]
+
+        snap = delta.snapshot(read, 2, 0)
+        self.assertEqual(snap["schema"], "merak-delta/1")
+        self.assertEqual(snap["all_nodes"], {group: ["GOP_new", "frame_sync_status", "panel_Backlight_on"],
+                                             other: ["DP_input", "DSC_status", "VRR", "debug_info"]})
+        self.assertEqual(snap["groups"], {group: ["frame_sync_status"]})
+        self.assertEqual([c for c in commands if c.startswith("cat ")],
+                         ["cat " + group + "/frame_sync_status"] * 2)
+        legacy = dict(snap)
+        del legacy["all_nodes"]
+        self.assertEqual(delta.compare(legacy, snap)["changed"], {})
+        for cmd in commands + [delta.USB]:
+            self.assertNotRegex(cmd, r"\.\.|;|settings put|service call|\bpush\b|>")
+
     def test_no_side_effect_attributes(self):
         forbidden = {"panel_Backlight_on", "panel_Backlight_off", "main_video_pixel_mute",
                      "panel_resume_no_pattern", "force_freerun", "mtk_drm_query_GOP_CRC"}

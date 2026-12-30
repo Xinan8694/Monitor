@@ -17,13 +17,18 @@ NODES = ("hdmirx/HDMI_INFO", "frame_sync_status", "active_port", "ipdma_count",
          "hdmi_count", "video_device_num", "mtk_drm_capability_WINDOW_NUM",
          "mtk_drm_capability_DMA_SCL_NUM", "mtk_drm_capability_MGW_NUM",
          "mtk_drm_capability_MEMC_NUM")
-INPUT = re.compile(r'[\w.]+/[\w.]+/HW\d+\b')
+INPUT = re.compile(r'[\w.]+/[\w.]+/(HW\d+)\b')
 COLUMNS = ("Clock Detect", "DE Stable", "Width", "Height", "Htotal", "Vtotal",
            "Pixel Freq(KHz)", "Refresh Rate(mHz)", "Color Space(1)", "Color Space(2)",
            "Color Depth", "AV Mute", "FRL Rate", "Lane Cnt", "YUV420 Flag", "Dsc FSM", "I/P", "5V")
-ROOT = r"/sys/devices/platform/(?:[\w@][\w.@,:+-]*/){1,3}mtk_dbg/"
+ROOT = r"/sys/devices/platform/(?:[\w@][\w.@,:+-]*/){1,4}mtk_dbg/"
 DISCOVER = "ls -d " + " ".join("/sys/devices/platform/" + "*/"*i + "mtk_dbg"
-                               for i in (1, 2, 3))
+                               for i in (1, 2, 3, 4))
+
+
+def node_names(raw):
+    return sorted({n for n in raw.splitlines() if re.fullmatch(r"[A-Za-z0-9_][\w.@:+-]*", n, re.ASCII)
+                   and ".." not in n})
 
 
 def rx_table(raw):
@@ -159,13 +164,17 @@ def display_modes(raw):
     return result
 
 
+def layer_label(name):
+    return next((s for s in ("Crosshair", "AimPoint", "GameAssist", "FpsCounter", "FpsOverlay",
+                             "local.monitor.dual", "GameBar", "Osd", "Reticle", "Monitor",
+                             "Overlay", "TvView", "SurfaceView", "TVPlayer", "Sideband",
+                             "Dim Layer", "StatusBar", "NavigationBar")
+                 if s.lower() in name.lower().replace("_", "")), "other")
+
+
 def layer_summary(name, body):
     # Never emit debug names, package names, handles, pointers or arbitrary vendor values.
-    label = next((s for s in ("Crosshair", "AimPoint", "GameAssist", "FpsCounter", "FpsOverlay",
-                               "local.monitor.dual", "TvView", "SurfaceView",
-                               "TVPlayer", "Sideband", "Dim Layer", "StatusBar", "NavigationBar")
-                  if s.lower() in name.lower().replace("_", "")), "other")
-    layer = {"name": label}
+    layer = {"name": layer_label(name)}
     hwc = re.search(r"\b(?:hwc(?:CompositionType)?|composition(?:Type| type)?|type)\s*[:=]\s*"
                     r"(DEVICE|CLIENT|SOLID_COLOR|SIDEBAND|CURSOR)\b", body, re.I)
     if hwc:
@@ -198,9 +207,79 @@ def layer_summary(name, body):
     return layer
 
 
+PIXEL_FORMAT = (r"RGBA_?8888|RGBX_?8888|BGRA_?8888|RGB_?888|RGB_?565|RGBA_?1010102|"
+                r"RGBA_F16|YCBCR_420_888|YV12|NV12|NV21|P010|IMPLEMENTATION_DEFINED|"
+                r"OPAQUE|TRANSPARENT|TRANSLUCENT|UNKNOWN")
+WINDOW_TYPES = {"1": "BASE_APPLICATION", "2": "APPLICATION", "2002": "PHONE",
+                "2003": "SYSTEM_ALERT", "2006": "SYSTEM_OVERLAY", "2008": "SYSTEM_DIALOG",
+                "2010": "SYSTEM_ERROR", "2038": "APPLICATION_OVERLAY"}
+
+
+def window_summary(raw):
+    """Only positively visible windows. Never retain the header or attributes verbatim."""
+    windows = []
+    parts = re.split(r"(?m)^[ \t]*(?:Window #\d+\s+)?Window\{([^\n}]*)\}[^\n]*$", raw)
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if re.search(r"\b(?:isVisible(?:Now)?|isOnScreen|visible|mHasSurface|mPolicyVisibility|"
+                     r"mSurfaceShown|shown|isReadyForDisplay|isVisibleRequested)\s*=\s*false\b|\bmHidden=true\b|"
+                     r"\bmViewVisibility=(?:0x)?[48]\b", body, re.I):
+            continue
+        if not (re.search(r"\b(?:isVisible(?:Now)?|isOnScreen|visible|mSurfaceShown|shown)\s*=\s*true\b", body, re.I)
+                or (re.search(r"\bmViewVisibility=(?:0x)?0\b", body)
+                    and re.search(r"\bmHasSurface=true\b", body))):
+            continue
+        item = {"name": layer_label(name), "visible": True}
+        kind = re.search(r"\b(?:ty|type|mType)\s*[:=]\s*(?:TYPE_)?(BASE_APPLICATION|APPLICATION(?:_OVERLAY|_STARTING)?|"
+                         r"SYSTEM_(?:ALERT|OVERLAY|DIALOG|ERROR)|STATUS_BAR|NAVIGATION_BAR|INPUT_METHOD|"
+                         r"ACCESSIBILITY_OVERLAY|TOAST|WALLPAPER|PHONE|\d{1,4})\b", body, re.I)
+        if kind:
+            value = WINDOW_TYPES.get(kind[1], kind[1].upper())
+            if not value.isdigit():
+                item["type"] = "TYPE_" + value
+        frame = re.search(r"\b(?:mFrame|frame)\s*[:=]\s*" + RECT, body)
+        if frame:
+            item["frame"] = list(map(float, frame.groups()))
+        fmt = re.search(r"\b(?:fmt|format|mFormat)\s*[:=]\s*(" + PIXEL_FORMAT + r"|-?\d{1,3})\b", body, re.I)
+        if fmt:
+            item["format"] = fmt[1].upper()
+        windows.append(item)
+    return windows
+
+
+def hwc_summary(raw):
+    section = re.search(r"(?ims)^[ \t]*Hardware Composer\b(.*?)(?=^[ \t]*(?:Composition layers|"
+                        r"Offscreen Layers|SurfaceFlinger|Scheduler|TimeStats|FrameTimeline|"
+                        r"Display [^\n]*HWC layers:)|\Z)", raw)
+    if not section:
+        return []
+    records = []
+    for block in re.split(r"(?im)(?=^[ \t]*(?:[-*+|][ \t]*)?(?:HWC[ \t]*)?(?:layer|display)\b)", section[1]):
+        item = {}
+        for kind, number in re.findall(r"\b(GOP|Plane)(?:[ _-]?id)?[ #=:\[\]_-]*(\d{1,4})\b", block, re.I):
+            item.setdefault(kind.lower(), []).append(int(number))
+        for key, pattern in (("composition", r"DEVICE|CLIENT|SOLID_COLOR|SIDEBAND|CURSOR"),
+                             ("format", PIXEL_FORMAT), ("blend", r"PREMULTIPLIED|PREMULT|COVERAGE")):
+            value = re.search(r"(?<![\w.])(?:HAL_PIXEL_FORMAT_|HWC2_(?:COMPOSITION|BLEND_MODE)_)?("
+                              + pattern + r")(?![\w.=])", block, re.I)
+            if value:
+                item[key] = value[1].upper()
+        if re.search(r"\bblend(?:[ _]?mode)?\s*[:=]\s*NONE\b", block, re.I):
+            item["blend"] = "NONE"
+        for word, val in re.findall(r"\b((?:m?is)?4k(?:ui|layer|surface)?|fallback)\b"
+                                    r"(?:\s*[:=]\s*(true|false|[01])\b)?", block, re.I):
+            item[word.lower()] = val.lower() if val else "present"
+        if item:
+            item["kind"] = "display" if re.match(r"[\s*+|-]*(?:HWC\s*)?display\b", block, re.I) else "layer"
+            records.append(item)
+    return records
+
+
 def sf_layers(raw):
     """Join front-end geometry to visible outputs by exact debug name, in memory only."""
     result, geometry, layers = {}, {}, []
+    hwc = hwc_summary(raw)
+    if hwc:
+        result["hwc_summary"] = hwc
     # A front-end composition type is a request. Only the output has the HWC decision.
     front = re.search(r"(?ms)^Composition layers\s*$(.*?)(?=^Offscreen Layers|^Display |\Z)", raw)
     if front:
@@ -215,7 +294,7 @@ def sf_layers(raw):
     raw = re.sub(r"(?ms)^Display \d+ \(virtual,.*?(?=^Display |\Z)", "", raw)
     display = re.search(r"(?im)^[ \t]*Composition Display\b", raw)
     if display:
-        raw_output = re.split(r"(?m)^Display |^Hardware Composer|^Composition layers", raw[display.start():], 1)[0]
+        raw_output = re.split(r"(?m)^[ \t]*(?:Display |Hardware Composer|Composition layers)", raw[display.start():], 1)[0]
         state = re.split(r"(?im)^[ \t]*(?:\d+ Layers|[-*]?[ \t]*(?:Output )?Layer\b)", raw_output, 1)[0]
         size = (dimensions(r"\bdisplaySpace\s*=[^\n]*?bounds[=: ]+[\[(]?", state) or
                 dimensions(r"Composition Display[^\n]*?\b", state) or
@@ -229,7 +308,7 @@ def sf_layers(raw):
         if hz:
             result["refresh_hz"] = float(hz[1])
     else:
-        raw_output = raw
+        raw_output = re.split(r"(?im)^[ \t]*Hardware Composer\b", raw, 1)[0]
     if "refresh_hz" not in result:
         hz = re.search(r"(?im)^\s*activeMode\s*[:=][^\n]*?\b(?:fps|refreshRate)\s*[:=]\s*" + RATE, raw)
         if hz:
@@ -251,19 +330,33 @@ def sf_layers(raw):
         if "hwc" in layer or "displayFrame" in layer:
             layers.append((name, layer))
 
-    # Some builds expose only the two-line HWC mini-dump (name, then Z | type | ...).
-    if not layers:
-        table = re.search(r"(?im)^[ \t]*Display[ \t]+\S+[ \t]+\([^\r\n)]*\bactive\b[^\r\n)]*\)"
-                          r"[ \t]+HWC layers:[ \t]*\r?$", raw)
-        if table:
-            lines = raw[table.end():].strip().splitlines()
-            for name, row in zip(lines, lines[1:]):
-                if not row.strip() or re.match(r"\s*Display .* HWC layers:", row, re.I):
-                    break
-                cells = [c.strip() for c in row.split("|")]
-                if len(cells) >= 6 and cells[2] in ("DEVICE", "CLIENT", "SOLID_COLOR", "SIDEBAND", "CURSOR"):
-                    body = "hwc=%s transform=%s displayFrame=%s sourceCrop=%s" % tuple(cells[2:6])
-                    layers.append((name.strip(), layer_summary(name, body)))
+    # Also enrich the physical output when the same name appears in both dumps.
+    table = re.search(r"(?im)^[ \t]*Display[ \t]+\S+[ \t]+\([^\r\n)]*\bactive\b[^\r\n)]*\)"
+                      r"[ \t]+HWC layers:[ \t]*\r?$", raw)
+    if table:
+        output = dict(layers)
+        lines = raw[table.end():].strip().splitlines()
+        for name, row in zip(lines, lines[1:]):
+            if not row.strip() or re.match(r"\s*Display .* HWC layers:", row, re.I):
+                break
+            cells = [c.strip() for c in row.split("|")]
+            if len(cells) < 6 or cells[2] not in ("DEVICE", "CLIENT", "SOLID_COLOR", "SIDEBAND", "CURSOR"):
+                continue
+            name = name.strip()
+            if output:
+                if name not in output:
+                    continue
+                layer = output[name]
+            else:
+                body = "hwc=%s transform=%s displayFrame=%s sourceCrop=%s" % tuple(cells[2:6])
+                layer = layer_summary(name, body)
+                layers.append((name, layer))
+            if re.fullmatch(r"-?\d{1,6}", cells[0]):
+                layer["z"] = int(cells[0])
+            if len(cells) > 6:
+                rate = re.fullmatch(RATE + r"(?:\s*Hz)?", cells[6], re.I)
+                if rate:
+                    layer["frame_rate"] = float(rate[1])
     if layers:
         result["layers"] = [{**geometry.get(name, {}), **layer} for name, layer in layers]
     return result
@@ -316,6 +409,23 @@ class Adb:
         return out
 
 
+DISPLAY_KEY = re.compile(
+    r"(?:(?:ro|persist|sys|debug|vendor|boot|feature|support|config|mtk|product|hw)\.)*"
+    r"(?:display|surface_?flinger|sf|hwc\d?|vrr|graphics|4k|uhd|refresh|frame_?rate|fps|panel)"
+    r"[a-z0-9_.-]*", re.I)
+SCALAR = re.compile(r"-?\d{1,9}(?:\.\d{1,6})?(?:hz)?|\d{2,5}x\d{2,5}(?:@\d{1,3}(?:\.\d+)?)?|"
+                    r"true|false|yes|no|on|off|enabled?|disabled?|auto|default|fixed|dynamic|"
+                    r"normal|native|adaptive|performance|standard|high|low|gpu|cpu|gles|skiagl|"
+                    r"skiavk|vulkan|opengl|hwc|client|device|sdr|hdr(?:10)?|rgb|yuv|4k|uhd", re.I)
+SENSITIVE = re.compile(r"serial|account|token|secret|password|mac|uuid|imei|addr|user|"
+                       r"(?:^|[_.-])(?:ip\d*|ipv[46]|wifi|package|uid|com|org|net|app|email)(?:[_.-]|$)", re.I)
+
+
+def display_props(props):
+    return {k: v for k, v in props.items() if DISPLAY_KEY.fullmatch(k) and
+            not SENSITIVE.search(k) and SCALAR.fullmatch(v)}
+
+
 def snapshot(adb, label, count=3, interval=0.35):
     errors = {}
     start = time.monotonic()
@@ -327,14 +437,23 @@ def snapshot(adb, label, count=3, interval=0.35):
             errors[key] = str(e) if isinstance(e, RuntimeError) else "timeout"
             return ""
 
-    info = {p: read(p, "getprop " + p) for p in PROPS}
+    props = dict(re.findall(r"(?m)^\[([\w.-]+)\]: \[([^\r\n]*)\]\r?$", read("display_props", "getprop")))
+    # Older builds may deny a bulk listing but allow individual reads.
+    def prop_value(name):
+        if not props:
+            return read(name, "getprop " + name)
+        if not props.get(name):
+            errors[name] = "property unavailable"
+        return props.get(name, "")
+
+    info = {p: prop_value(p) for p in PROPS}
+    info["display_props"] = display_props(props)
     for prop in GRAPHICS_PROPS:
         if not re.fullmatch(r"[0-9]{1,5}|true|false|yes|no|on|off", info[prop], re.I):
             info[prop] = ""
             errors.setdefault(prop, "empty or unrecognized property")
     # ro.product.unique can contain other identifying information. Keep only MT model tokens.
-    info["platform_tokens"] = re.findall(r"(?i)MTK?\d{4,5}",
-                                        read("platform_tokens", "getprop ro.product.unique"))
+    info["platform_tokens"] = re.findall(r"(?i)MTK?\d{4,5}", prop_value("ro.product.unique"))
     info["kernel"] = read("kernel", "uname -r")
     info["source_setting"] = read("source_setting", "settings get system current_source_for_tvplayer")
     info["screen"] = read("screen", "wm size")
@@ -346,26 +465,33 @@ def snapshot(adb, label, count=3, interval=0.35):
             errors.setdefault(key, "unrecognized layout")
         elif key == "sf" and not info[key].get("layers"):
             errors.setdefault(key, "no recognized visible layers")
+    info["windows"] = window_summary(read("windows", "dumpsys window windows"))
     inventory = {}
     for key, cmd in [
         ("modules", "ls /vendor/lib/modules /vendor_dlkm/lib/modules"),
         ("libraries", "ls /vendor/lib64 /system_ext/lib64 /system/framework"),
         ("services", "dumpsys -l"), ("video", "cat /sys/class/video4linux/video*/name"),
         ("packages", "pm list packages -s"), ("drm", "ls /sys/class/drm")]:
-        inventory[key] = sorted({s.strip() for s in read(key, cmd, True).splitlines()
-                                 if re.search(r"mtk|mediatek|mt\d{4}|d[pr]m|hdmi|^dp|tvinput|tv_input|"
+        items = read(key, cmd, True).splitlines()
+        if key == "packages":
+            items = [s for s in items if s in ("package:com.mediatek.tvinput", "package:mitv.service",
+                                              "package:com.xiaomi.mitv.tvplayer")]
+        inventory[key] = sorted({s.strip() for s in items
+                                 if (key == "packages" or not SENSITIVE.search(s)) and re.search(r"mtk|mediatek|mt\d{4}|d[pr]m|hdmi|^dp|tvinput|tv_input|"
                                               r"tvservice|tvplayer|pq|scaler|composer|srccap|v4l|panel|dip|inputsource|ambilight|"
                                               r"video|display|card\d|mixer|dsc|multiview", s, re.I)})
     xml = read("product_xml", "cat /system/etc/mitv.config_product.xml")
     flags = re.findall(r'<item\s+key="([\w.]+)"\s+value="([\w.]+)"', xml)
     info["product_flags"] = {k: v for k, v in flags if re.search(
         r'pip\b|pbp|multi_screen|multiview|hdmi_game|display_dlg|^4k_|port_usb|4k_ui', k, re.I)}
-    roots = [p for p in read("mtk_dbg", DISCOVER, True).splitlines()
-             if re.fullmatch(ROOT, p + "/") and re.search("src.?cap|drm|kms|disp", p, re.I)]
+    discovered = sorted({p for p in read("mtk_dbg", DISCOVER, True).splitlines()
+                         if re.fullmatch(ROOT, p + "/", re.ASCII)})
+    info["mtk_dbg_files"] = {p: node_names(read(p, "ls -1 " + p)) for p in discovered}
+    roots = [p for p in discovered if re.search("src.?cap|drm|kms|disp", p, re.I)]
     if not roots:
         errors.setdefault("mtk_dbg", "no recognized display sysfs roots")
     nodes = set()
-    for root in sorted(set(roots))[:12]:
+    for root in roots[:12]:
         paths = [root + "/" + n for n in NODES]
         listing = read(root, "ls -d " + " ".join(paths), True)
         nodes.update(set(listing.splitlines()).intersection(paths))
@@ -439,13 +565,14 @@ def main():
                 summary(json.loads(f.read_text(encoding="utf-8")))
             return
         adb = Adb(a.serial, a.adb)
-        adb.shell("getprop ro.product.model")
         report = snapshot(adb, a.output.stem, a.count)
+        if not report["info"]["ro.product.model"] and "display_props" in report["errors"]:
+            raise RuntimeError("cannot read device properties")
         with a.output.open("x", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False, indent=2)
         summary(report)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError) as exc:
-        p.error(str(exc))
+        p.error("timeout" if isinstance(exc, subprocess.TimeoutExpired) else str(exc))
 
 
 if __name__ == "__main__":
