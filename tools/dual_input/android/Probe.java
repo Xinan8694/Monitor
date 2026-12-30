@@ -38,7 +38,7 @@ import java.util.Collections;
 import java.util.Locale;
 
 /** Public TIF only. Explicit, time-bounded tests. No capture, overlay or audio permissions. */
-public final class Probe extends Activity {
+public class Probe extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout root;
     private TvView a, b;
@@ -202,6 +202,7 @@ public final class Probe extends Activity {
         private final SurfaceView surface;
         private final Gl gl = renderer.equals("gles") ? new Gl() : null;
         private final int width, height;
+        private int drawW, drawH;
         private final boolean full;
         private final Paint paint = new Paint();
         private final int[] colors = {Color.rgb(1, 1, 1), Color.rgb(8, 8, 8), Color.rgb(16, 16, 16),
@@ -213,6 +214,8 @@ public final class Probe extends Activity {
             this.full = full;
             width = full ? 3840 : 512;
             height = full ? 2160 : 128;
+            drawW = width;
+            drawH = height;
             surface = new SurfaceView(Probe.this);
             surface.setZOrderMediaOverlay(true);
             holder = surface.getHolder();
@@ -240,6 +243,8 @@ public final class Probe extends Activity {
         }
 
         @Override public void surfaceChanged(SurfaceHolder h, int format, int w, int height) {
+            drawW = w > 0 ? w : width;
+            drawH = height > 0 ? height : this.height;
             int lw = surface.getWidth(), lh = surface.getHeight();
             int pw = Math.round(lw * (float) mode.getPhysicalWidth() / root.getWidth());
             int ph = Math.round(lh * (float) mode.getPhysicalHeight() / root.getHeight());
@@ -279,7 +284,7 @@ public final class Probe extends Activity {
 
         private void rect(Canvas c, int x, int y, int w, int h, int color) {
             if (gl != null) {
-                GLES20.glScissor(x, height - y - h, w, h);
+                GLES20.glScissor(x, drawH - y - h, w, h);
                 GLES20.glClearColor(Color.red(color) / 255f, Color.green(color) / 255f,
                         Color.blue(color) / 255f, 1f);
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
@@ -291,7 +296,7 @@ public final class Probe extends Activity {
 
         private void draw(Canvas c, int frame) {
             if (c != null) c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
-            int w = width, h = height;
+            int w = drawW, h = drawH;
             int flash = (frame & 1) == 0 ? Color.WHITE : Color.BLACK;
             if (full) {
                 // Visit both physical edges. CLEAR above must remove the preceding positions.
@@ -353,30 +358,33 @@ public final class Probe extends Activity {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
             int[] version = new int[2];
             check(display != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(display, version, 0, version, 1));
+            EGLConfig config = tenBit ? createContext(true, 3) : null;
+            if (config == null) config = createContext(tenBit, 2);
+            check(config != null);
+            window = EGL14.eglCreateWindowSurface(display, config, target, new int[]{EGL14.EGL_NONE}, 0);
+            check(window != EGL14.EGL_NO_SURFACE);
+        }
+
+        private EGLConfig createContext(boolean tenBit, int clientVersion) {
             int rgb = tenBit ? 10 : 8;
             int[] attrs = {EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_RENDERABLE_TYPE, clientVersion == 3 ? 0x0040 : EGL14.EGL_OPENGL_ES2_BIT,
                     EGL14.EGL_RED_SIZE, rgb, EGL14.EGL_GREEN_SIZE, rgb, EGL14.EGL_BLUE_SIZE, rgb,
                     EGL14.EGL_ALPHA_SIZE, tenBit ? 2 : 8, EGL14.EGL_BUFFER_SIZE, 32, EGL14.EGL_NONE};
             int[] count = new int[1], bits = new int[1];
-            check(EGL14.eglChooseConfig(display, attrs, 0, null, 0, 0, count, 0) && count[0] > 0);
+            if (!EGL14.eglChooseConfig(display, attrs, 0, null, 0, 0, count, 0) || count[0] == 0) return null;
             EGLConfig[] configs = new EGLConfig[count[0]];
-            check(EGL14.eglChooseConfig(display, attrs, 0, configs, 0, configs.length, count, 0));
+            if (!EGL14.eglChooseConfig(display, attrs, 0, configs, 0, configs.length, count, 0)) return null;
             // EGL channel sizes are minima. Skip larger float configs.
-            EGLConfig config = null;
             for (int i = 0; i < count[0]; i++) {
                 if (EGL14.eglGetConfigAttrib(display, configs[i], EGL14.EGL_BUFFER_SIZE, bits, 0)
                         && bits[0] == 32) {
-                    config = configs[i];
-                    break;
+                    context = EGL14.eglCreateContext(display, configs[i], EGL14.EGL_NO_CONTEXT,
+                            new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, clientVersion, EGL14.EGL_NONE}, 0);
+                    if (context != EGL14.EGL_NO_CONTEXT) return configs[i];
                 }
             }
-            check(config != null);
-            context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
-                    new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
-            check(context != EGL14.EGL_NO_CONTEXT);
-            window = EGL14.eglCreateWindowSurface(display, config, target, new int[]{EGL14.EGL_NONE}, 0);
-            check(window != EGL14.EGL_NO_SURFACE);
+            return null;
         }
 
         void clear() {

@@ -498,6 +498,25 @@ Window #4 Window{c u0 Reticle}:
             lib.write_bytes(b"\x7fELF\0" + b"\0".join(s.encode() for s in strings))
             self.assertEqual(firmware.index(lib)["native_names_only"], sorted(names))
 
+    def test_vdex_041(self):
+        dex = bytearray(112)
+        dex[:8] = b"dex\n041\0"
+        struct.pack_into("<I", dex, 32, len(dex))
+        with tempfile.TemporaryDirectory() as folder:
+            f = Path(folder) / "boot.vdex"
+            f.write_bytes(b"vdex\0" + dex)
+            result = firmware.index(f)
+        self.assertEqual(result["dex"], {"vdex_dex0": firmware.dex_index(dex)})
+        self.assertNotIn("vdex_names_only", result)
+
+    def test_vdex_names_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f = Path(folder) / "compact.vdex"
+            f.write_bytes(b"vdex\0cdex\0IMiTVProvider\0unrelated\0IMiTVProvider")
+            result = firmware.index(f)
+        self.assertIn("warning", result)
+        self.assertEqual(result["vdex_names_only"], ["IMiTVProvider"])
+
     def test_vdex_bounds_overlap_versions_and_invalid_tables(self):
         def dex(version=b"039", size=112):
             buf = bytearray(112)
@@ -509,7 +528,7 @@ Window #4 Window{c u0 Reticle}:
         struct.pack_into("<II", broken, 56, 1, 999)
         with tempfile.TemporaryDirectory() as folder:
             f = Path(folder) / "boot.vdex"
-            bad = b"vdex021\0" + dex(b"041") + dex(size=60) + dex(size=2**32-1) + broken
+            bad = b"vdex021\0" + dex(b"042") + dex(size=60) + dex(size=2**32-1) + broken
             f.write_bytes(bad + b"dex\n039\0")
             report = firmware.index(f)
             self.assertEqual(report["dex"], {})
@@ -588,6 +607,14 @@ Window #4 Window{c u0 Reticle}:
 
 
 class SessionTests(unittest.TestCase):
+    def test_dry_run_activity_routing(self):
+        with contextlib.redirect_stdout(io.StringIO()) as plan:
+            run_session.main(["--dry-run"])
+        components = [line.split(" -n ")[1].split()[0] for line in plan.getvalue().splitlines()
+                      if "am start" in line]
+        self.assertEqual(components, ["local.monitor.dual/.OverlayProbe"] * 2 +
+                         ["local.monitor.dual/.Probe"] * 3)
+
     def test_dry_run_is_offline_and_does_not_disclose_transport(self):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "new"
@@ -632,16 +659,22 @@ class SessionTests(unittest.TestCase):
     def test_session_local_reports_and_filtered_stage_logs(self, run, sleep, prompt):
         calls = []
         old = b"100.001 123 456 I MonitorDual: +2ms duration_s=99\n"
+        done = (b"100.002 123 456 I MonitorDual: +45000ms timeout/complete A=true B_requested=false "
+                b"B=false A_losses=0 callback_overlap_max_ms=0\n")
         current = (b"100.002 123 456 I MonitorDual: +3ms duration_s=45\n"
                    b"100.003 123 456 I MonitorDual: +4ms A tune com.private/SECRET view=1x1\n"
                    b"100.004 123 456 I MonitorDual: +5ms overlay=full posts=12 submit_fps=159.10 "
                    b"callback_ms_median/p95=6.100/7.200 draw_post_ms_median/p95=1.000/1.300\n")
 
+        # Overlay statistics arrive one poll after the activity's completion line.
+        tagged = iter([old, old + current] * 3 + [old, done, done + current] * 2 +
+                      [old, done] + [old, done, done + current] * 2 + [old, old + current])
+
         def fake(cmd, **kwargs):
             self.assertFalse(kwargs.get("shell"))
             if "logcat" in cmd:
                 calls.append(cmd)
-                return mock.Mock(stdout=old if len(calls) % 2 else old + current)
+                return mock.Mock(stdout=next(tagged))
             return mock.Mock(stdout=b"{}")
 
         run.side_effect = fake
@@ -654,7 +687,7 @@ class SessionTests(unittest.TestCase):
             for log in logs:
                 data = log.read_text()
                 self.assertNotRegex(data, "99|SECRET|private")
-                self.assertIn("submit_fps=159.10", data)
+                self.assertIn("timeout/complete" if "F2-off" in log.name else "submit_fps=159.10", data)
             for name in ("host-timing.json", "compare.txt", "osd-diff.json", "F0-to-restore.json",
                          "F2-off-to-F2-full.json", "F2-off-to-F2-small.json"):
                 self.assertTrue((Path(folder) / name).is_file())
@@ -664,7 +697,12 @@ class SessionTests(unittest.TestCase):
         folder = ROOT / "tools/dual_input/android"
         manifest = ET.parse(folder / "AndroidManifest.xml")
         self.assertFalse(manifest.findall("uses-permission"))
-        self.assertIn("Translucent", manifest.find("application").get("{http://schemas.android.com/apk/res/android}theme"))
+        ns = "{http://schemas.android.com/apk/res/android}"
+        app = manifest.find("application")
+        themes = {a.get(ns + "name"): a.get(ns + "theme") for a in app.findall("activity")}
+        self.assertEqual(app.get(ns + "theme"), "@android:style/Theme.Material.NoActionBar.Fullscreen")
+        self.assertEqual(themes[".Probe"], app.get(ns + "theme"))
+        self.assertEqual(themes[".OverlayProbe"], "@android:style/Theme.Translucent.NoTitleBar.Fullscreen")
         src = (folder / "Probe.java").read_text(encoding="utf-8")
         for part in ('option("renderer", "canvas")', 'option("format", "rgba8")',
                      'getFloatExtra("rate", 0)', 'if (!overlayOnly) open(false)',

@@ -32,7 +32,7 @@ def build(sdk, version):
         classes = work / "classes"
         classes.mkdir()
         run("javac", "-encoding", "UTF-8", "--release", "8", "-classpath", api, "-d", classes,
-            HERE / "Trial.java", HERE / "Probe.java")
+            HERE / "Trial.java", HERE / "Probe.java", HERE / "OverlayProbe.java")
         run(tool("d8"), "--lib", api, "--min-api", "26", "--output", work,
             *sorted(classes.rglob("*.class")))
         raw = work / "raw.apk"

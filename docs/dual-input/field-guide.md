@@ -12,6 +12,7 @@
 set "TV=192.0.2.1:5555"
 set "D=tools\dual_input"
 set "OUT=dual-local\run01"
+set "OVERLAY=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.OverlayProbe"
 set "PROBE=adb -P 5037 -s %TV% shell am start -n local.monitor.dual/.Probe"
 python -B tools/dual_input/run_session.py --dry-run
 python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out dual-local/run01
@@ -24,8 +25,8 @@ python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out 
 | F0 | 原厂 A 全屏，准星关，等菜单消失。Windows B 上可选运行 `host_timing.py`，保存 EDID 缓存、桌面尺寸和活动信号时序。独立调试机跳过 |
 | index | 保持 F0，先完成固件索引。相同固件复测可加 `--skip-index` |
 | F1 → F1-off | 手动开准星再关，每次等菜单消失。脚本生成 `osd-diff.json` 和两次 Merak 差分 |
-| F0+overlay | 保持原厂 A，依次启动 full Canvas 和 GLES，不传 a，不创建 TvView。确认底层 A 仍在运动 |
-| F2 | 探针用 TvView 接管 A，依次运行 off、full、small。逐轮等自动退出并确认 A 恢复 |
+| F0+overlay | 保持原厂 A，用透明 `.OverlayProbe` 依次启动 full Canvas 和 GLES，不传 a，不创建 TvView。确认底层 A 仍在运动 |
+| F2 | 不透明 `.Probe` 用 TvView 接管 A，依次运行 off、full、small。逐轮等自动退出并确认 A 恢复 |
 | restore | 手动恢复原厂 A 全屏和准星关，再回车。核对 `compare.txt`、各轮对 F0 的差分及 full、small 对 F2-off 的差分 |
 
 每轮保存 `阶段-display.json`、`阶段.json` 和按 UTC 时间、阶段区分的 MonitorDual 日志。日志只留本轮可识别的探针消息。报告保留在本地，分享前复核脱敏。仅列出新发现的 `mtk_dbg` 文件名，内容读取仍限原白名单。DP 状态不能由 HDMI_INFO 推断，缺失、拒绝读取和未识别都记为未知。
@@ -44,10 +45,10 @@ python -B tools/dual_input/run_session.py --serial 192.0.2.1:5555 --a HW9 --out 
 以下命令按需逐条运行，等上一轮退出。首轮基线默认 `renderer=canvas`、`rate=0`、`format=rgba8`。整轮复测可给脚本加 `--rate 160`。仅叠加层发出帧率请求，系统可能不采纳。先单独换渲染器，再加速率请求，最后单独换格式。
 
 ~~~bat
-%PROBE% --es overlay full --es renderer canvas
-%PROBE% --es overlay full --es renderer gles
-%PROBE% --es overlay full --es renderer gles --ef rate 160
-%PROBE% --es overlay full --es renderer gles --ef rate 160 --es format rgba10
+%OVERLAY% --es overlay full --es renderer canvas
+%OVERLAY% --es overlay full --es renderer gles
+%OVERLAY% --es overlay full --es renderer gles --ef rate 160
+%OVERLAY% --es overlay full --es renderer gles --ef rate 160 --es format rgba10
 %PROBE% --es a HW9 --es layout full --es overlay small
 ~~~
 

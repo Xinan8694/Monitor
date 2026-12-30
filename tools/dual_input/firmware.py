@@ -9,7 +9,7 @@ import struct
 import zipfile
 
 LIMIT = 128 << 20
-DEX_MAGIC = re.compile(rb"dex\n0(?:3[5-9]|40)\x00")
+DEX_MAGIC = re.compile(rb"dex\n0(?:3[5-9]|4[01])\x00")
 MATCH = re.compile(
     # Graphics policy, high refresh paths and vendor allowlists.
     r"4k_?ui|UhdActivity|uhd_?list|graphics_?4k|4kSurface|HighWayPath|"
@@ -30,7 +30,7 @@ MATCH = re.compile(
 
 
 def dex_index(buf):
-    """Read ordinary DEX 035–040 tables. Report definitions separately from method IDs."""
+    """Read ordinary DEX 035–041 tables. Report definitions separately from method IDs."""
     def u32(pos):
         return struct.unpack_from("<I", buf, pos)[0]
 
@@ -102,6 +102,11 @@ def dex_index(buf):
     return hits
 
 
+def binary_names(data):
+    return sorted({s.decode("ascii") for s in re.findall(rb"[A-Za-z0-9_.$/-]{4,180}", data)
+                   if MATCH.search(s.decode("ascii"))})
+
+
 def index(path):
     if path.stat().st_size > LIMIT:
         raise ValueError("file over 128 MiB")
@@ -127,6 +132,7 @@ def index(path):
             pos = start + size
         if not dex:
             result["warning"] = "no valid embedded ordinary DEX in VDEX"
+            result["vdex_names_only"] = binary_names(data)
     elif data.startswith(b"PK"):
         dex = {}
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -152,8 +158,7 @@ def index(path):
                         if names:
                             result["jvm_names_only"][entry.filename] = names
     elif data.startswith(b"\x7fELF"):
-        result["native_names_only"] = sorted({s.decode("ascii") for s in
-            re.findall(rb"[A-Za-z0-9_.$/-]{4,180}", data) if MATCH.search(s.decode("ascii"))})
+        result["native_names_only"] = binary_names(data)
     else:
         raise ValueError("expected APK/JAR, standard DEX, VDEX or ELF")
     return result

@@ -6,8 +6,12 @@
         <intent><action android:name="android.media.tv.TvInputService"/></intent>
     </queries>
     <application android:label="Monitor • Dual Probe" android:allowBackup="false"
-        android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen">
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <activity android:name=".Probe" android:exported="true"
-            android:excludeFromRecents="true" android:screenOrientation="landscape"/>
+            android:excludeFromRecents="true" android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"/>
+        <activity android:name=".OverlayProbe" android:exported="true"
+            android:excludeFromRecents="true" android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen"/>
     </application>
 </manifest>

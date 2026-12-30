@@ -59,14 +59,14 @@ def session(args):
         else:
             input(title + " [Enter] ")
 
-    def run(cmd, save=None):
+    def run(cmd, save=None, timeout=30):
         if dry:
             plan = ["python", "-B", Path("tools/dual_input") / cmd[2].name, *cmd[3:]] if cmd[0] == sys.executable else cmd
             print(" ".join("SERIAL" if str(x) == args.serial else str(x) for x in plan),
                   "" if save is None else "[save %s]" % save.name)
             return b""
         result = subprocess.run(list(map(str, cmd)), capture_output=True, check=True,
-                                timeout=30 if cmd[0] == "adb" else None)
+                                timeout=timeout if cmd[0] == "adb" else None)
         if save is not None:
             with save.open("xb") as f:
                 f.write(result.stdout)
@@ -79,14 +79,15 @@ def session(args):
     logcat = adb + ["logcat", "-d", "-v", "epoch", "-s", "MonitorDual:I"]
     reports = {}
 
-    def snap(stage, options=None):
+    def snap(stage, options=None, overlay="off"):
         # Compare tagged log records on the device clock. Never clear the shared buffer.
         old = set(log_lines(run(logcat)))
         log = out / ("%s-%s.log" % (stamp(), stage))
         if options:
-            run(adb + ["shell", "am", "start", "-W", "-n", "local.monitor.dual/.Probe",
+            component = "local.monitor.dual/.OverlayProbe" if stage.startswith("F0+overlay") else "local.monitor.dual/.Probe"
+            run(adb + ["shell", "am", "start", "-W", "-n", component,
                        *options, "--ei", "seconds", str(args.seconds)])
-            end = time.monotonic() + args.seconds + 1
+            end = time.monotonic() + args.seconds + 3
             if not dry:
                 time.sleep(3)
         report = out / (stage + "-display.json")
@@ -95,14 +96,32 @@ def session(args):
         reports[stage] = report
         if options and not dry:
             time.sleep(max(0, end - time.monotonic()))
-        lines = [s for s in log_lines(run(logcat)) if s not in old]
+        # The activity logs completion before Benchmark.stop() prints the final stats.
+        marker = "submit_fps=" if overlay != "off" else " timeout/complete "
+        poll = options and not dry
+        deadline = time.monotonic() + 3
+        lines = {}
+        for attempt in range(11):
+            remaining = deadline - time.monotonic()
+            if poll and remaining <= 0:
+                break
+            try:
+                raw = run(logcat, timeout=remaining if poll else 30)
+            except subprocess.TimeoutExpired:
+                if not poll:
+                    raise
+                break
+            lines.update((s, None) for s in log_lines(raw) if s not in old)
+            if not poll or any(marker in s for s in lines) or attempt == 10:
+                break
+            time.sleep(min(0.3, max(0, deadline - time.monotonic())))
         if dry:
             print("[filtered log %s]" % log.name)
         else:
             with log.open("x", encoding="utf-8") as f:
                 for line in lines:
                     print(line, file=f)
-            if options and not any(" timeout/complete " in s for s in lines):
+            if options and not any(marker in s for s in lines):
                 print(stage, "probe completion unconfirmed. Check A and repeat if needed.")
 
     def diff(before, after):
@@ -135,7 +154,7 @@ def session(args):
         if args.rate and overlay != "off":
             options += ["--ef", "rate", str(args.rate)]
         step(stage + "  确认原厂 A 已恢复，回车启动限时探针" + ("并接管 A" if stage.startswith("F2") else ""))
-        snap(stage, options)
+        snap(stage, options, overlay)
     step("restore  退出探针后，手动恢复原厂 A 全屏、准星关")
     snap("restore")
     script("probe.py", "compare", *reports.values(), save=out / "compare.txt")
