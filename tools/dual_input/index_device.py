@@ -17,7 +17,8 @@ FIXED = ("/system/framework/mitvmiddlewareimpl.jar",
          "/system/framework/framework.jar", "/system/framework/services.jar")
 LIB_DIRS = ("/vendor/lib64/hw", "/vendor/lib64", "/system_ext/lib64")
 LIB_LIMIT = 30
-LIB_MATCH = re.compile(r"hwcomposer|mtk.*tv|mediatek.*tv|tvinput|srccap|dip|g2d|drm|pq|display", re.I)
+LIB_MATCH = re.compile(r"hwcomposer|mtk.*tv|mediatek.*tv|tvinput|srccap|dip|gop|utopia|gfx|g2d|drm|pq|display", re.I)
+LIB_PRIORITY = re.compile(r"hwcomposer|mtk|mediatek|tvinput|srccap|dip|gop|utopia|gfx|g2d|pq", re.I)
 BASE = r"/(?:system|system_ext|product|vendor|odm)"
 
 
@@ -50,12 +51,14 @@ def collect(adb):
         try:
             names = adb.shell("ls -1 " + folder).splitlines()
             libraries.extend(folder + "/" + n for n in sorted(set(names))
-                             if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so", n)
+                             if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]*\.so", n)
                              and LIB_MATCH.search(n))
         except (RuntimeError, subprocess.TimeoutExpired):
             results[folder] = {"error": "not listed"}
     if len(libraries) > LIB_LIMIT:
         results["libraries"] = {"warning": "scanning first %d of %d" % (LIB_LIMIT, len(libraries))}
+    # Stable across all three directories: keep directory/name order within each tier.
+    libraries.sort(key=lambda path: not LIB_PRIORITY.search(path.rsplit("/", 1)[-1]))
     found.update(libraries[:LIB_LIMIT])
     for path in sorted(found):
         try:

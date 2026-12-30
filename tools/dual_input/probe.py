@@ -253,11 +253,12 @@ def sf_layers(raw):
 
     # Some builds expose only the two-line HWC mini-dump (name, then Z | type | ...).
     if not layers:
-        table = re.search(r"(?im)^Display .* \(active\) HWC layers:[ \t]*$", raw)
+        table = re.search(r"(?im)^[ \t]*Display[ \t]+\S+[ \t]+\([^\r\n)]*\bactive\b[^\r\n)]*\)"
+                          r"[ \t]+HWC layers:[ \t]*\r?$", raw)
         if table:
             lines = raw[table.end():].strip().splitlines()
             for name, row in zip(lines, lines[1:]):
-                if not row.strip():
+                if not row.strip() or re.match(r"\s*Display .* HWC layers:", row, re.I):
                     break
                 cells = [c.strip() for c in row.split("|")]
                 if len(cells) >= 6 and cells[2] in ("DEVICE", "CLIENT", "SOLID_COLOR", "SIDEBAND", "CURSOR"):

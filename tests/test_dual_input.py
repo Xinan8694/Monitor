@@ -172,6 +172,33 @@ Display 2 (physical, "SECRET")
         self.assertNotIn("buffer", rotated)
         self.assertNotIn("refresh_hz", sf)
 
+    def test_android14_indented_active_hwc_table(self):
+        for kind in ("internal", "physical"):
+            with self.subTest(kind=kind):
+                sf = probe.sf_layers(f"""  Display 7 (external, inactive) HWC layers:
+  Offscreen#SECRET
+  0 | 0 | CLIENT | NONE | 0 0 1 1 | 0 0 1 1 | 60
+  Display 4619827259835644672 ({kind}, active) HWC layers:
+  -----------------------------------------------------------
+  Layer name
+  Z | Window Type | Comp Type | Transform | Disp Frame | Source Crop | Frame Rate
+  -----------------------------------------------------------
+  SurfaceView[local.monitor.dual/.Probe](BLAST)#428
+  1 | 0 | DEVICE | NONE | 0 0 3840 2160 | 0 0 3840 2160 | 160
+  -----------------------------------------------------------
+  SurfaceView[SECRET](BLAST)#429
+  2 | 0 | CLIENT | NONE | 0 0 3840 2160 | 0 0 1920 1080 | 60
+  -----------------------------------------------------------
+  Display 8 (physical, inactive) HWC layers:
+  Hidden
+  3 | 0 | DEVICE | NONE | 0 0 1 1 | 0 0 1 1 | 60
+""")
+                full, scaled = sf["layers"]
+                self.assertEqual((full["name"], full["hwc"], full["scale"]),
+                                 ("local.monitor.dual", "DEVICE", [1, 1]))
+                self.assertEqual((scaled["hwc"], scaled["scale"]), ("CLIENT", [2, 2]))
+                self.assertNotRegex(json.dumps(sf), "SECRET|BLAST|428|429|4619827259835644672")
+
     def test_osd_diff_uses_both_controls_and_preserves_duplicates(self):
         def report(*layers):
             return {"info": {"sf": {"layers": list(layers)}}}
@@ -324,6 +351,26 @@ Display 2 (physical, "SECRET")
         results = index_device.collect(device)
         self.assertEqual(sum(p.endswith(".so") for p in results), index_device.LIB_LIMIT)
         self.assertIn("warning", results["libraries"])
+
+    @mock.patch("index_device.subprocess.run", side_effect=OSError)
+    def test_core_libraries_rank_before_generic_drm_across_directories(self, run):
+        device = MonitorFixture()
+        shell = device.shell
+        generic = ["android.hardware.drm@1.%02d.so" % i for i in range(40)]
+        listings = {
+            "ls -1 /vendor/lib64/hw": "hwcomposer.mtk.so",
+            "ls -1 /vendor/lib64": "\n".join(generic + ["libmtkDisplay.so", "libGoP.so",
+                                                    "libutopia.so", "libgfx;echo.so"]),
+            "ls -1 /system_ext/lib64": "libGFX.so\nlibMediaTekTV.so",
+        }
+        device.shell = lambda cmd: listings[cmd] if cmd in listings else shell(cmd)
+        index_device.collect(device)
+        pulled = {call.args[0][-2] for call in run.call_args_list if call.args[0][-2].endswith(".so")}
+        core = {"/vendor/lib64/hw/hwcomposer.mtk.so", "/vendor/lib64/libmtkDisplay.so",
+                "/vendor/lib64/libGoP.so", "/vendor/lib64/libutopia.so",
+                "/system_ext/lib64/libGFX.so", "/system_ext/lib64/libMediaTekTV.so"}
+        remaining = index_device.LIB_LIMIT - len(core)
+        self.assertEqual(pulled, core | {"/vendor/lib64/" + n for n in generic[:remaining]})
 
     def test_display_keywords_in_dex_and_elf(self):
         names = ["set4KUI", "4k_ui", "UhdActivity", "uhd_list", "graphics_4k", "4kSurface",
