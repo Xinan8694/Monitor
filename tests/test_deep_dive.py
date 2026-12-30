@@ -143,7 +143,7 @@ class SnapshotTests(unittest.TestCase):
 
 class PublishedResultsTests(unittest.TestCase):
     def test_sizes_and_units(self):
-        result = json.loads((ROOT / "docs/dual-input/hud-sparse-results.json").read_text())
+        result = json.loads((ROOT / "tests/fixtures/hud-sparse-results.json").read_text())
         self.assertEqual(result["pixels"], 3840 * 2160 * 160)
         self.assertEqual(result["strict_kept_nonblack"] - result["original_kept_gt8"], 313)
         self.assertEqual(result["strict_roundtrip_mismatches"], 0)
